@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Magic Cam</string>
+    <string name="app_name">ZoomForge Cam</string>
     <string name="camera_error_generic">Camera unavailable. Check permissions.</string>
     <string name="camera_error_no_lens">No camera lens found.</string>
     <string name="permission_rationale_camera">ZoomForge needs camera access to capture and AI-enhance photos.</string>
@@ -25,6 +25,10 @@
     <string name="review_share">Share</string>
     <string name="review_retake">Retake</string>
     <string name="review_save">Save</string>
+    <string name="review_saving">Saving…</string>
+    <string name="review_save_failed">Could not save the photo. Check storage permission and available space.</string>
+    <string name="review_share_failed">Could not share the photo.</string>
+    <string name="review_file_missing">The photo file is no longer available.</string>
     <string name="review_timings_full">Merge %1$d ms · AI %2$d ms · Total %3$d ms</string>
     <string name="review_saved">Saved</string>
     <string name="review_processing_ms">Processing %d ms</string>

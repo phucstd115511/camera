@@ -18,6 +18,7 @@ fun localProp(key: String): String? = localProps.getProperty(key)?.takeIf { it.i
 android {
     namespace = "com.magiccam"
     compileSdk = 36
+    ndkVersion = "27.2.12479018"
 
     defaultConfig {
         applicationId = "com.magiccam"
@@ -29,11 +30,11 @@ android {
         externalNativeBuild {
             cmake {
                 cppFlags += "-std=c++17"
-                // Optional: NCNN SDK root (include/ncnn + <abi>/libncnn.a).
-                // Set ncnn.dir in local.properties; absent -> SR is a stub.
+                cppFlags += "-fexceptions"
+                // Optional NCNN SDK root. Set ncnn.dir in local.properties;
+                // without it the app uses the graceful no-NCNN fallback.
                 localProp("ncnn.dir")?.let { arguments += "-DNCNN_DIR=$it" }
                 localProp("opencv.dir")?.let { arguments += "-DOpenCV_DIR=$it" }
-                // -fexceptions off for NCNN; keep on for OpenCV/JNI ergonomics
                 arguments += "-DANDROID_STL=c++_static"
             }
         }
@@ -86,7 +87,7 @@ dependencies {
     val composeBom = platform("androidx.compose:compose-bom:2024.09.01")
     implementation(composeBom)
     implementation("androidx.compose.material3:material3")
-    implementation("androidx.compose.material:material-icons-core")
+    implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")

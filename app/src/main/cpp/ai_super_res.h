@@ -24,14 +24,16 @@
 namespace zoomforge {
 
 struct SuperResConfig {
-    int scale = 2;                // 2 or 4
+    int scale = 4;                // Expected model scale (2 or 4)
     int tileSize = 256;           // input tile size (model-dependent)
     int overlap = 32;             // overlap between adjacent tiles
     int numThreads = 4;           // CPU threads for NCNN
-    bool useGpu = true;           // try Vulkan first, fall back to CPU
+    bool useGpu = true;           // Vulkan when available
     float claheClip = 2.0f;       // CLAHE clip limit
     int claheGrid = 8;            // CLAHE grid size
     float sharpenAmount = 0.35f;  // unsharp mask amount (0 = off)
+    std::string inputBlobName = "data";
+    std::string outputBlobName = "output";
 };
 
 struct SuperResResult {

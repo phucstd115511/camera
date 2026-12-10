@@ -1,77 +1,76 @@
 package com.magiccam
 
+import android.content.Intent
 import android.os.Bundle
-import android.view.Window
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.viewModels
+import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Star
+import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import com.magiccam.camera.CameraEngine
-import com.magiccam.ui.CameraViewModel
 import com.magiccam.domain.CameraUiState
 import com.magiccam.domain.FocusMode
 import com.magiccam.domain.ProcessingState
 import com.magiccam.review.ReviewActivity
+import com.magiccam.ui.CameraViewModel
 import com.magiccam.ui.theme.ZoomForgeTheme
 
 class MainActivity : ComponentActivity() {
 
-    // Application-scoped: the ViewModel outlives config changes, so holding an
-    // Activity here would leak it. The engine only needs cacheDir/assets.
-    private val engine by lazy { CameraEngine(applicationContext) }
-    private var cameraPermission: androidx.activity.result.ActivityResultLauncher<String>? = null
+    // CameraEngine receives applicationContext, so it never retains this Activity.
+    private val engineDelegate = lazy { CameraEngine(applicationContext) }
+    private val engine by engineDelegate
+    private val cameraViewModelDelegate = viewModels<CameraViewModel> {
+        CameraViewModel.Factory(engine)
+    }
+    private val cameraViewModel by cameraViewModelDelegate
+    private lateinit var cameraPermission: ActivityResultLauncher<String>
 
     private fun hasCameraPermission(): Boolean =
-        androidx.core.content.ContextCompat.checkSelfPermission(
+        ContextCompat.checkSelfPermission(
             this, android.Manifest.permission.CAMERA
         ) == android.content.pm.PackageManager.PERMISSION_GRANTED
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // Immersive via WindowInsetsControllerCompat: android.view
-        // .WindowInsetsController is an interface with no public constructor,
-        // so the platform call does not compile. The compat wrapper also
-        // behaves correctly on Android 15+ where edge-to-edge is enforced.
         WindowCompat.setDecorFitsSystemWindows(window, false)
         WindowInsetsControllerCompat(window, window.decorView).apply {
             hide(WindowInsetsCompat.Type.systemBars())
-            systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         }
 
-        // CAMERA is a runtime permission: without asking, cameraIdList() and
-        // openCamera() throw SecurityException on every modern Android.
         cameraPermission = registerForActivityResult(
-            androidx.activity.result.contract.ActivityResultContracts.RequestPermission()
+            ActivityResultContracts.RequestPermission()
         ) { granted ->
-            if (granted) engine.discoverCameras()
-            else engine.reportError("Camera permission denied")
+            if (granted) cameraViewModel.discoverCameras()
+            else cameraViewModel.engine?.reportError("Camera permission denied")
         }
         if (!hasCameraPermission()) {
-            cameraPermission?.launch(android.Manifest.permission.CAMERA)
+            cameraPermission.launch(android.Manifest.permission.CAMERA)
         }
 
         setContent {
             ZoomForgeTheme {
-                val vm: CameraViewModel by viewModels { CameraViewModel.Factory(engine) }
+                val vm = cameraViewModel
                 val state by vm.ui.collectAsState()
                 val capture by vm.capture.collectAsState()
 
@@ -84,15 +83,14 @@ class MainActivity : ComponentActivity() {
                     }
                     vm.consumeCapture()
                     startActivity(
-                        android.content.Intent(this@MainActivity, ReviewActivity::class.java)
+                        Intent(this@MainActivity, ReviewActivity::class.java)
                             .putExtra(ReviewActivity.EXTRA_RESULT, result)
                     )
                 }
 
                 ViewfinderContent(state = state, vm = vm, onCapture = { vm.captureBurst() })
 
-                // The user may grant the permission from Settings and come
-                // back; retry discovery on every resume until it succeeds.
+                // Retry after the user returns from Settings with permission enabled.
                 LaunchedEffect(state.availableCameras.size, state.lastError) {
                     if (state.availableCameras.isEmpty() && hasCameraPermission()) {
                         vm.discoverCameras()
@@ -100,6 +98,18 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (hasCameraPermission()) cameraViewModel.discoverCameras()
+    }
+
+    override fun onPause() {
+        // Review owns the foreground while this Activity is paused. Stop the
+        // sensor and release any SR weights/GPU allocators to reduce heat/RAM.
+        if (cameraViewModelDelegate.isInitialized()) cameraViewModel.engine?.close()
+        super.onPause()
     }
 }
 
@@ -115,15 +125,16 @@ private fun ViewfinderContent(
         AndroidView(
             factory = { ctx ->
                 android.view.TextureView(ctx).apply {
-                    // The surface only exists once the texture is available;
-                    // TextureView.surface is not public on all API levels.
+                    // The Surface only exists once the texture is available.
+                    // Wrapping on every recompose would leak a Surface per frame.
                     surfaceTextureListener = object : android.view.TextureView.SurfaceTextureListener {
-                        // One Surface per SurfaceTexture. Wrapping on every
-                        // callback would hand the engine a fresh window each
-                        // time and leak the previous one.
                         override fun onSurfaceTextureAvailable(
                             st: android.graphics.SurfaceTexture, w: Int, h: Int
-                        ) { engine.attachSurface(android.view.Surface(st)) }
+                        ) {
+                            val size = engine.ui.value.previewSize
+                            st.setDefaultBufferSize(size.width, size.height)
+                            engine.attachSurface(android.view.Surface(st), st)
+                        }
                         override fun onSurfaceTextureSizeChanged(
                             st: android.graphics.SurfaceTexture, w: Int, h: Int
                         ) {}
@@ -134,10 +145,7 @@ private fun ViewfinderContent(
                     }
                 }
             },
-            modifier = Modifier.fillMaxSize(),
-            // The SurfaceTextureListener in factory() is the only reliable
-            // hook: wrapping the texture on every recompose would leak a
-            // Surface per frame.
+            modifier = Modifier.fillMaxSize()
         )
 
         FocusGridOverlay(state.focusDistance)
@@ -198,6 +206,7 @@ private fun FocusGridOverlay(focusDistance: Float) {
 
 @Composable
 private fun ZoomStrip(state: CameraUiState, engine: CameraEngine) {
+    val canZoom = state.zoomMax > state.zoomMin
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f)),
         shape = RoundedCornerShape(24.dp)
@@ -206,9 +215,13 @@ private fun ZoomStrip(state: CameraUiState, engine: CameraEngine) {
             Text("Zoom", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(modifier = Modifier.width(8.dp))
             Slider(
-                value = state.zoomRatio,
+                value = state.zoomRatio.coerceIn(
+                    if (canZoom) state.zoomMin else 1f,
+                    if (canZoom) state.zoomMax else 2f
+                ),
                 onValueChange = { engine.setZoom(it) },
-                valueRange = state.zoomMin..state.zoomMax,
+                valueRange = if (canZoom) state.zoomMin..state.zoomMax else 1f..2f,
+                enabled = canZoom,
                 modifier = Modifier.width(180.dp),
                 colors = SliderDefaults.colors(thumbColor = MaterialTheme.colorScheme.primary)
             )
@@ -299,7 +312,9 @@ private fun ExposureStrip(state: CameraUiState, engine: CameraEngine) {
 
 @Composable
 private fun CaptureBar(state: CameraUiState, onCapture: () -> Unit) {
-    val isBusy = state.processingState != ProcessingState.Idle && state.processingState != ProcessingState.Done
+    val isBusy = state.processingState == ProcessingState.CapturingBurst ||
+        state.processingState == ProcessingState.AligningAndMerging ||
+        state.processingState == ProcessingState.EnhancingAI
     Button(
         onClick = onCapture,
         enabled = !isBusy,
@@ -356,7 +371,7 @@ private fun BoxScope.ProcessingBanner(state: CameraUiState) {
         ProcessingState.CapturingBurst -> "Capturing burst…"
         ProcessingState.AligningAndMerging -> "Aligning frames…"
         ProcessingState.EnhancingAI -> "AI enhancing…"
-        ProcessingState.Done -> "Done — tap Review"
+        ProcessingState.Done -> "Done"
         ProcessingState.Error -> state.lastError ?: "Error"
     } ?: return
     Card(
@@ -384,4 +399,3 @@ private fun BoxScope.ProcessingBanner(state: CameraUiState) {
         )
     }
 }
-

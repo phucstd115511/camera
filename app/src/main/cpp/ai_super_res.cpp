@@ -21,6 +21,10 @@
 #include <string>
 #include <vector>
 
+#ifndef ZOOMFORGE_MAX_TILE_SIZE
+#define ZOOMFORGE_MAX_TILE_SIZE 512
+#endif
+
 #if defined(ZOOMFORGE_HAVE_NCNN)
 #include <ncnn/net.h>
 #include <ncnn/mat.h>
@@ -45,14 +49,15 @@ inline float featherWeight(float d, float overlap) {
     const float t = d / overlap;
     if (t <= 0.0f) return 0.0f;
     if (t >= 1.0f) return 1.0f;
-    return 0.5f - 0.5f * std::cos(static_cast<float>(M_PI) * t);
+    constexpr float kPi = 3.14159265358979323846f;
+    return 0.5f - 0.5f * std::cos(kPi * t);
 }
 
 // Light CLAHE on the L channel of a BGR image.
 cv::Mat applyClahe(const cv::Mat& bgr, float clip, int grid) {
     if (bgr.empty()) return bgr;
     cv::Mat lab;
-    cvtColor(bgr, lab, cv::COLOR_BGR2Lab);
+    cv::cvtColor(bgr, lab, cv::COLOR_BGR2Lab);
     std::vector<cv::Mat> channels;
     cv::split(lab, channels);
     cv::Ptr<cv::CLAHE> clahe = cv::createCLAHE();
@@ -61,7 +66,7 @@ cv::Mat applyClahe(const cv::Mat& bgr, float clip, int grid) {
     clahe->apply(channels[0], channels[0]);
     cv::merge(channels, lab);
     cv::Mat out;
-    cvtColor(lab, out, cv::COLOR_Lab2BGR);
+    cv::cvtColor(lab, out, cv::COLOR_Lab2BGR);
     return out;
 }
 
@@ -114,9 +119,9 @@ public:
         opt.linux_multithread = true;
         net_.set_option(opt);
 
-        // NCNN expects the model dir + param/bin names. On Android these are
-        // loaded from assets via AAssetManager; the caller (JNI) resolves
-        // them to temporary files or memory buffers before calling here.
+        // NCNN expects the model directory plus param/bin filenames. The
+        // Kotlin camera engine copies the bundled assets into app cache and
+        // passes this directory and the matching filenames through JNI.
         const std::string paramPath = modelDir + "/" + paramName;
         const std::string binPath = modelDir + "/" + binName;
         if (net_.load(paramPath.c_str(), binPath.c_str()) != 0) {
@@ -124,19 +129,25 @@ public:
             return -1;
         }
 
-        // Probe input/output layer names.
-        const auto& layers = net_.layers();
-        if (layers.empty()) {
-            error_ = "NCNN model has no layers";
-            return -1;
-        }
-        inputName_ = layers[0]->name;
-        outputName_ = layers.back()->name;
-        for (auto it = layers.rbegin(); it != layers.rend(); ++it) {
-            if ((*it)->type == "Output") {
-                outputName_ = (*it)->name;
-                break;
+        // Extractor keys are blob names, not layer names. Query NCNN's
+        // declared graph inputs/outputs and prefer the configured names when
+        // present; otherwise accept the sole input/output of a compatible
+        // single-image SR model.
+        const auto& inputNames = net_.input_names();
+        const auto& outputNames = net_.output_names();
+        const auto chooseBlob = [](const std::vector<const char*>& names,
+                                   const std::string& preferred) -> std::string {
+            for (const char* name : names) {
+                if (name && preferred == name) return name;
             }
+            if (names.size() == 1 && names.front()) return names.front();
+            return {};
+        };
+        inputName_ = chooseBlob(inputNames, cfg.inputBlobName);
+        outputName_ = chooseBlob(outputNames, cfg.outputBlobName);
+        if (inputName_.empty() || outputName_.empty()) {
+            error_ = "could not resolve a single NCNN SR input/output blob";
+            return -1;
         }
 
         cfg_ = cfg;
@@ -156,6 +167,13 @@ public:
             res.error = "invalid input (need CV_8UC3 BGR)";
             return res;
         }
+        if (cfg.scale <= 0 || cfg.scale > 8 ||
+            cfg.tileSize <= 0 || cfg.tileSize > ZOOMFORGE_MAX_TILE_SIZE ||
+            cfg.overlap < 0 || cfg.overlap >= cfg.tileSize || cfg.numThreads <= 0 ||
+            (cfg.claheClip > 0.0f && cfg.claheGrid <= 0)) {
+            res.error = "invalid super-resolution scale/tile/post-processing config";
+            return res;
+        }
 
         const double t0 = nowMs();
         const int tile = cfg.tileSize;
@@ -166,9 +184,8 @@ public:
         // the model; outputs are blended with a feathered weight ramp so the
         // seams between tiles vanish.
         const double t1 = nowMs();
-        // Accumulation canvas is sized from the model's ACTUAL scale, read
-        // off the first tile output — cfg.scale is a hint, and a mismatch
-        // would index outside the canvas below.
+        // Accumulation canvas is sized from the model's actual first-tile
+        // output. The observed scale must match cfg.scale before any blending.
         int scale = 0;
         cv::Mat accum;
         cv::Mat weight;
@@ -193,8 +210,8 @@ public:
                 const int tow = tileOut.cols;
                 const int toh = tileOut.rows;
                 if (scale == 0) {
-                    // Trust the model. Require an integer upscale factor so
-                    // tile boundaries land on whole pixels.
+                    // Derive the actual model output factor and require it to
+                    // match the selected model's configured scale.
                     scale = tow / tw;
                     if (scale < 1 || scale > 8 || tow != tw * scale || toh != th * scale) {
                         res.error = "model output " + std::to_string(tow) + "x" +
@@ -203,10 +220,19 @@ public:
                                     std::to_string(th) + " input tile";
                         return res;
                     }
+                    if (scale != cfg.scale) {
+                        res.error = "configured model scale " + std::to_string(cfg.scale) +
+                                    " does not match actual output scale " +
+                                    std::to_string(scale);
+                        return res;
+                    }
                     accum = cv::Mat::zeros(inputBgr.rows * scale,
                                            inputBgr.cols * scale, CV_32FC3);
                     weight = cv::Mat::zeros(inputBgr.rows * scale,
                                             inputBgr.cols * scale, CV_32FC1);
+                } else if (tow != tw * scale || toh != th * scale) {
+                    res.error = "model output scale changed between tiles";
+                    return res;
                 }
                 const int ox = x * scale;
                 const int oy = y * scale;
@@ -219,7 +245,7 @@ public:
                 // Only edges that actually abut a neighbouring tile are
                 // feathered: feathering the canvas border would drive the
                 // accumulated weight to 0 there and blow up the divide.
-                cv::Mat wmask(toh, tow, CV_32FC1, cv::Mat::ones(toh, tow, CV_32FC1));
+                cv::Mat wmask = cv::Mat::ones(toh, tow, CV_32FC1);
                 const float o = static_cast<float>(overlap) * scale;
                 const bool hasLeft = overlap > 0 && x > 0;
                 const bool hasTop = overlap > 0 && y > 0;
@@ -246,11 +272,15 @@ public:
                     wmask = wy * wx;
                 }
 
+                cv::Mat weightChannels[] = {wmask, wmask, wmask};
+                cv::Mat wmask3;
+                cv::merge(weightChannels, 3, wmask3);
+
                 cv::Mat f32;
                 tileOut.convertTo(f32, CV_32FC3);
                 cv::Mat roi = accum(cv::Rect(ox, oy, tow, toh));
                 cv::Mat wroi = weight(cv::Rect(ox, oy, tow, toh));
-                roi += f32.mul(wmask);
+                roi += f32.mul(wmask3);
                 wroi += wmask;
                 ++tilesProcessed;
             }
@@ -266,7 +296,10 @@ public:
         // otherwise divide to black; clamp the divisor instead.
         cv::Mat safeWeight;
         cv::max(weight, 1e-6f, safeWeight);
-        cv::divide(accum, safeWeight, accum);
+        cv::Mat weightChannels[] = {safeWeight, safeWeight, safeWeight};
+        cv::Mat safeWeight3;
+        cv::merge(weightChannels, 3, safeWeight3);
+        cv::divide(accum, safeWeight3, accum);
         accum.convertTo(accum, CV_8UC3);
 
         // --- Post-processing ------------------------------------------------
