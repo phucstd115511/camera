@@ -5,13 +5,17 @@
 // tiled NCNN super-resolution when a model/backend is configured.
 
 #include "burst_pipeline.h"
+#include "super_res_model_contract.h"
 
+#include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cmath>
+#include <cstdio>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -89,6 +93,23 @@ bool shouldRetrySuperResOnCpu(const std::string& error) {
            !contains("allocation failed") &&
            !contains("bad_alloc") &&
            !contains("bad alloc");
+}
+
+double laplacianVariance(const cv::Mat& bgr) {
+    try {
+        if (bgr.empty() || bgr.type() != CV_8UC3) return -1.0;
+        cv::Mat gray;
+        cv::cvtColor(bgr, gray, cv::COLOR_BGR2GRAY);
+        cv::Mat laplacian;
+        cv::Laplacian(gray, laplacian, CV_64F, 3);
+        cv::Scalar mean;
+        cv::Scalar deviation;
+        cv::meanStdDev(laplacian, mean, deviation);
+        const double variance = deviation[0] * deviation[0];
+        return std::isfinite(variance) ? variance : -1.0;
+    } catch (...) {
+        return -1.0;
+    }
 }
 
 }  // namespace
@@ -217,7 +238,8 @@ public:
             auto it = jobs_.find(jobId);
             if (it == jobs_.end()) {
                 setError("job not found: " + std::to_string(jobId));
-                outResult.error = "job not found";
+                outResult.fallbackReason = 2;
+                outResult.error = "job not found: " + std::to_string(jobId);
                 return -1;
             }
             job = std::move(it->second);
@@ -227,19 +249,35 @@ public:
         outResult.framesInput = static_cast<int32_t>(job->frames.size());
         const auto conversionStart = std::chrono::steady_clock::now();
         std::vector<cv::Mat> framesBgr;
-        framesBgr.reserve(job->frames.size());
-        for (const StoredFrame& frame : job->frames) {
-            try {
-                cv::Mat bgr = yuv420ToBgr(
-                    frame.y.data(), frame.u.data(), frame.v.data(),
-                    job->width, job->height,
-                    frame.yStride, frame.yPixelStride,
-                    frame.uStride, frame.uPixelStride,
-                    frame.vStride, frame.vPixelStride);
-                if (!bgr.empty()) framesBgr.push_back(std::move(bgr));
-            } catch (const cv::Exception& error) {
-                ZF_LOG("YUV conversion skipped a frame: %s", error.what());
+        try {
+            framesBgr.reserve(job->frames.size());
+            for (const StoredFrame& frame : job->frames) {
+                try {
+                    cv::Mat bgr = yuv420ToBgr(
+                        frame.y.data(), frame.u.data(), frame.v.data(),
+                        job->width, job->height,
+                        frame.yStride, frame.yPixelStride,
+                        frame.uStride, frame.uPixelStride,
+                        frame.vStride, frame.vPixelStride);
+                    if (!bgr.empty()) framesBgr.push_back(std::move(bgr));
+                } catch (const cv::Exception& error) {
+                    ZF_LOG("YUV conversion skipped a frame: %s", error.what());
+                }
             }
+        } catch (const std::bad_alloc&) {
+            outResult.fallbackReason = 2;
+            outResult.error = "out of memory while converting burst frames";
+            setError(outResult.error);
+            ZF_LOG("alignAndMerge: jobId=%d failed reason=%s",
+                   jobId, outResult.error.c_str());
+            return -1;
+        } catch (const std::exception& error) {
+            outResult.fallbackReason = 2;
+            outResult.error = std::string("burst frame conversion failed: ") + error.what();
+            setError(outResult.error);
+            ZF_LOG("alignAndMerge: jobId=%d failed reason=%s",
+                   jobId, outResult.error.c_str());
+            return -1;
         }
         const double conversionMs = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - conversionStart).count();
@@ -251,11 +289,46 @@ public:
             return -1;
         }
 
-        const MergeResult merge = zoomforge::alignAndMerge(framesBgr, AlignConfig{});
-        if (merge.merged.empty()) {
-            outResult.error = merge.error.empty() ? "alignment produced no image" : merge.error;
+        MergeResult merge;
+        try {
+            merge = zoomforge::alignAndMerge(framesBgr, AlignConfig{});
+        } catch (const cv::Exception& error) {
+            outResult.error = std::string("align/merge OpenCV exception: ") + error.what();
             outResult.fallbackReason = 2;
             setError(outResult.error);
+            ZF_LOG("alignAndMerge: jobId=%d failed reason=%s",
+                   jobId, outResult.error.c_str());
+            return -1;
+        } catch (const std::bad_alloc&) {
+            outResult.error = "out of memory during burst alignment/merge";
+            outResult.fallbackReason = 2;
+            setError(outResult.error);
+            ZF_LOG("alignAndMerge: jobId=%d failed reason=%s",
+                   jobId, outResult.error.c_str());
+            return -1;
+        } catch (const std::exception& error) {
+            outResult.error = std::string("align/merge exception: ") + error.what();
+            outResult.fallbackReason = 2;
+            setError(outResult.error);
+            ZF_LOG("alignAndMerge: jobId=%d failed reason=%s",
+                   jobId, outResult.error.c_str());
+            return -1;
+        } catch (...) {
+            outResult.error = "align/merge failed with an unknown exception";
+            outResult.fallbackReason = 2;
+            setError(outResult.error);
+            ZF_LOG("alignAndMerge: jobId=%d failed reason=%s",
+                   jobId, outResult.error.c_str());
+            return -1;
+        }
+        if (merge.merged.empty() || merge.merged.type() != CV_8UC3 ||
+            merge.merged.cols <= 0 || merge.merged.rows <= 0) {
+            outResult.error = merge.error.empty()
+                ? "alignment produced no valid CV_8UC3 image" : merge.error;
+            outResult.fallbackReason = 2;
+            setError(outResult.error);
+            ZF_LOG("alignAndMerge: jobId=%d failed reason=%s",
+                   jobId, outResult.error.c_str());
             return -1;
         }
 
@@ -264,13 +337,31 @@ public:
         outResult.totalMs = conversionMs + merge.timings.totalMs;
         outResult.error = merge.error;
         const size_t mergedFrames = job->frames.size();
+        job->merged = merge.merged;
         job->frames.clear();
-        ZF_LOG("alignAndMerge: jobId=%d released %zu copied YUV frames after merge",
-               jobId, mergedFrames);
-        {
+        try {
             std::lock_guard<std::mutex> lock(mutex_);
             jobs_[jobId] = std::move(job);
+        } catch (const std::bad_alloc&) {
+            outResult.error = "out of memory while registering merged image for export";
+            outResult.fallbackReason = 2;
+            setError(outResult.error);
+            ZF_LOG("alignAndMerge: jobId=%d failed before result registration reason=%s",
+                   jobId, outResult.error.c_str());
+            return -1;
+        } catch (const std::exception& error) {
+            outResult.error = std::string("could not register merged image: ") + error.what();
+            outResult.fallbackReason = 2;
+            setError(outResult.error);
+            ZF_LOG("alignAndMerge: jobId=%d failed before result registration reason=%s",
+                   jobId, outResult.error.c_str());
+            return -1;
         }
+        ZF_LOG("alignAndMerge: jobId=%d stored merged=%dx%d framesAligned=%d "
+               "releasedFrames=%zu mergeMs=%.3f",
+               jobId, merge.merged.cols, merge.merged.rows,
+               outResult.framesAligned, mergedFrames, outResult.totalMs);
+        setError("");
         return 0;
     }
 
@@ -352,6 +443,124 @@ public:
         } catch (const std::exception& error) {
             setError(std::string("bitmap pixel copy exception: ") + error.what());
             return -1;
+        }
+    }
+
+    int32_t exportMergedImageFile(int32_t jobId,
+                                  const std::string& outputPath,
+                                  int32_t jpegQuality,
+                                  int32_t rotationDegrees,
+                                  bool mirrorHorizontally,
+                                  MergedImageFileResult& outResult) override {
+        outResult = MergedImageFileResult{};
+        const auto totalStart = std::chrono::steady_clock::now();
+        std::string temporaryOutputPath;
+        const auto fail = [this, &outResult, &temporaryOutputPath, &totalStart](
+                              const std::string& reason) -> int32_t {
+            outResult.ok = false;
+            outResult.error = reason.empty() ? "merged image export failed" : reason;
+            outResult.totalMs = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - totalStart).count();
+            if (!temporaryOutputPath.empty()) std::remove(temporaryOutputPath.c_str());
+            setError(outResult.error);
+            ZF_LOG("exportMergedImageFile failed reason=%s", outResult.error.c_str());
+            return -1;
+        };
+
+        if (jobId < 0 || outputPath.empty() || jpegQuality < 1 || jpegQuality > 100) {
+            return fail("invalid merged-image export job/path/JPEG quality");
+        }
+        const int rotation = ((rotationDegrees % 360) + 360) % 360;
+        if (rotation != 0 && rotation != 90 && rotation != 180 && rotation != 270) {
+            return fail("merged-image export rotation must be 0, 90, 180, or 270 degrees");
+        }
+
+        cv::Mat merged;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            const auto it = jobs_.find(jobId);
+            if (it == jobs_.end() || !it->second || it->second->merged.empty()) {
+                return fail("no merged bitmap for job " + std::to_string(jobId));
+            }
+            merged = it->second->merged;
+        }
+        if (merged.type() != CV_8UC3 || merged.cols <= 0 || merged.rows <= 0) {
+            return fail("merged image has invalid dimensions or pixel format");
+        }
+
+        try {
+            cv::Mat oriented;
+            switch (rotation) {
+                case 90:
+                    cv::rotate(merged, oriented, cv::ROTATE_90_CLOCKWISE);
+                    break;
+                case 180:
+                    cv::rotate(merged, oriented, cv::ROTATE_180);
+                    break;
+                case 270:
+                    cv::rotate(merged, oriented, cv::ROTATE_90_COUNTERCLOCKWISE);
+                    break;
+                default:
+                    oriented = merged;
+                    break;
+            }
+            if (mirrorHorizontally) {
+                cv::Mat mirrored;
+                cv::flip(oriented, mirrored, 1);
+                oriented = std::move(mirrored);
+            }
+            if (oriented.empty() || oriented.type() != CV_8UC3) {
+                return fail("could not orient merged image for JPEG export");
+            }
+
+            temporaryOutputPath = outputPath + ".tmp.jpg";
+            std::remove(temporaryOutputPath.c_str());
+            const std::vector<int> jpegOptions = {
+                cv::IMWRITE_JPEG_QUALITY, jpegQuality
+            };
+            const auto encodeStart = std::chrono::steady_clock::now();
+            if (!cv::imwrite(temporaryOutputPath, oriented, jpegOptions)) {
+                return fail("OpenCV could not encode merged JPEG");
+            }
+            const long long temporaryBytes = fileSizeOrMinusOne(temporaryOutputPath);
+            if (temporaryBytes <= 0) {
+                return fail("merged JPEG encoder produced an empty output file");
+            }
+            if (std::rename(temporaryOutputPath.c_str(), outputPath.c_str()) != 0) {
+                return fail("could not atomically publish merged JPEG");
+            }
+            temporaryOutputPath.clear();
+            const long long outputBytes = fileSizeOrMinusOne(outputPath);
+            if (outputBytes <= 0) {
+                std::remove(outputPath.c_str());
+                return fail("published merged JPEG is missing or empty");
+            }
+
+            outResult.ok = true;
+            outResult.width = oriented.cols;
+            outResult.height = oriented.rows;
+            outResult.bytes = static_cast<std::int64_t>(outputBytes);
+            outResult.totalMs = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - totalStart).count();
+            outResult.error.clear();
+            setError("");
+            ZF_LOG("exportMergedImageFile: jobId=%d output=%dx%d rotation=%d mirrored=%d "
+                   "jpegQuality=%d encodeMs=%.3f totalMs=%.3f bytes=%lld path=%s",
+                   jobId, outResult.width, outResult.height, rotation,
+                   mirrorHorizontally ? 1 : 0, jpegQuality,
+                   std::chrono::duration<double, std::milli>(
+                       std::chrono::steady_clock::now() - encodeStart).count(),
+                   outResult.totalMs, static_cast<long long>(outResult.bytes),
+                   outputPath.c_str());
+            return 0;
+        } catch (const cv::Exception& error) {
+            return fail(std::string("OpenCV merged-image export failed: ") + error.what());
+        } catch (const std::bad_alloc&) {
+            return fail("out of memory while exporting merged image");
+        } catch (const std::exception& error) {
+            return fail(std::string("merged-image export exception: ") + error.what());
+        } catch (...) {
+            return fail("merged-image export failed with an unknown exception");
         }
     }
 
@@ -526,6 +735,254 @@ public:
         setError("");
         outResult = std::move(result);
         return 0;
+    }
+
+    int32_t runSuperResolutionFile(
+        const std::string& inputPath,
+        const std::string& outputPath,
+        std::uint64_t maxOutputPixels,
+        ImageFileSuperResResult& outResult) override {
+        outResult = ImageFileSuperResResult{};
+        const auto totalStart = std::chrono::steady_clock::now();
+        std::string temporaryOutputPath;
+        const auto fail = [this, &outResult, &temporaryOutputPath](
+                              const std::string& reason) -> int32_t {
+            outResult.ok = false;
+            outResult.error = reason.empty() ? "ImageCapture SR failed" : reason;
+            if (!temporaryOutputPath.empty()) std::remove(temporaryOutputPath.c_str());
+            setError(outResult.error);
+            SR_LOGE("capture-file SR failed reason=%s", outResult.error.c_str());
+            return -1;
+        };
+
+        if (inputPath.empty() || outputPath.empty() || inputPath == outputPath) {
+            return fail("invalid ImageCapture SR input/output path");
+        }
+        if (maxOutputPixels == 0) {
+            return fail("ImageCapture SR output-pixel budget is zero");
+        }
+
+        try {
+            // OpenCV applies EXIF orientation by default; the output JPEG is
+            // written with normalized pixels and no huge Android Bitmap.
+            cv::Mat image = cv::imread(inputPath, cv::IMREAD_COLOR);
+            if (image.empty() || image.type() != CV_8UC3 ||
+                image.cols <= 0 || image.rows <= 0) {
+                return fail("could not decode full-resolution ImageCapture JPEG");
+            }
+            outResult.inputWidth = image.cols;
+            outResult.inputHeight = image.rows;
+            outResult.fileOutputWidth = image.cols;
+            outResult.fileOutputHeight = image.rows;
+
+            SuperResConfig baseConfig;
+            {
+                std::lock_guard<std::mutex> lock(srMutex_);
+                if (!srEngine_ || !srEngine_->isInitialized()) {
+                    return fail("super-resolution engine not initialised");
+                }
+                baseConfig = srConfig_;
+            }
+            const std::uint64_t outputBudget = std::min(
+                maxOutputPixels, baseConfig.maxOutputPixels);
+            SuperResRoi roi;
+            if (!superResCenteredRoiWithinOutputLimit(
+                    image.cols, image.rows, baseConfig.scale, outputBudget, roi)) {
+                return fail("could not compute a safe ImageCapture SR ROI");
+            }
+            const cv::Rect roiRect(roi.x, roi.y, roi.width, roi.height);
+            if (roiRect.x < 0 || roiRect.y < 0 ||
+                roiRect.x > image.cols - roiRect.width ||
+                roiRect.y > image.rows - roiRect.height) {
+                return fail("computed ImageCapture SR ROI is outside the decoded image");
+            }
+            outResult.roiX = roi.x;
+            outResult.roiY = roi.y;
+            outResult.roiWidth = roi.width;
+            outResult.roiHeight = roi.height;
+
+            SR_LOGI("pipeline input source=ImageCapture dimensions=%dx%d "
+                    "decodedOrientationApplied=true inferenceROI=%d,%d,%d,%d "
+                    "scale=%d tileSize=%d overlap=%d outputBudget=%llu "
+                    "preInferenceDownscale=false",
+                    image.cols, image.rows, roi.x, roi.y, roi.width, roi.height,
+                    baseConfig.scale, baseConfig.tileSize, baseConfig.overlap,
+                    static_cast<unsigned long long>(outputBudget));
+
+            cv::Mat sourceRoi = image(roiRect);
+            const double sharpnessBefore = laplacianVariance(sourceRoi);
+            SuperResResult srResult;
+            {
+                // Serialize inference with init/shutdown. The file decode and
+                // ROI math happen outside this lock; the engine remains alive
+                // until both Vulkan and CPU retry paths finish.
+                std::lock_guard<std::mutex> lock(srMutex_);
+                if (!srEngine_ || !srEngine_->isInitialized()) {
+                    return fail("super-resolution engine shut down before capture inference");
+                }
+                SuperResConfig processConfig = srConfig_;
+                processConfig.maxOutputPixels = std::min(
+                    outputBudget, processConfig.maxOutputPixels);
+                try {
+                    srResult = srEngine_->process(sourceRoi, processConfig);
+                } catch (const std::bad_alloc&) {
+                    srResult.error = "out of memory during capture ROI inference";
+                } catch (const std::exception& error) {
+                    srResult.error = std::string("capture ROI inference exception: ") + error.what();
+                }
+
+                if (!srResult.ok && processConfig.useGpu &&
+                    shouldRetrySuperResOnCpu(srResult.error)) {
+                    const std::string gpuError = srResult.error.empty()
+                        ? "Vulkan capture ROI inference failed without details"
+                        : srResult.error;
+                    SR_LOGW("Vulkan capture ROI inference failed: %s; retrying on CPU",
+                            gpuError.c_str());
+                    SuperResConfig cpuInitConfig = srConfig_;
+                    cpuInitConfig.useGpu = false;
+                    try {
+                        srEngine_->shutdown();
+                        const int32_t cpuInit = srEngine_->init(
+                            srModelDir_, srParamName_, srBinName_, cpuInitConfig);
+                        if (cpuInit != 0) {
+                            srResult.error = "Vulkan inference failed: " + gpuError +
+                                "; CPU initialization failed: " + srEngine_->lastError();
+                        } else {
+                            srConfig_ = cpuInitConfig;
+                            SuperResConfig cpuProcessConfig = cpuInitConfig;
+                            cpuProcessConfig.maxOutputPixels = std::min(
+                                outputBudget, cpuProcessConfig.maxOutputPixels);
+                            SuperResResult cpuResult = srEngine_->process(
+                                sourceRoi, cpuProcessConfig);
+                            if (cpuResult.ok) {
+                                srResult = std::move(cpuResult);
+                            } else {
+                                const std::string cpuError = cpuResult.error.empty()
+                                    ? "CPU capture ROI inference failed without details"
+                                    : cpuResult.error;
+                                srResult.error = "Vulkan inference failed: " + gpuError +
+                                    "; CPU retry failed: " + cpuError;
+                                srResult.backend = "ncnn-cpu";
+                            }
+                        }
+                    } catch (const std::bad_alloc&) {
+                        srResult.error = "Vulkan inference failed: " + gpuError +
+                            "; out of memory during CPU capture retry";
+                        srResult.backend = "ncnn-cpu";
+                    } catch (const std::exception& error) {
+                        srResult.error = "Vulkan inference failed: " + gpuError +
+                            "; CPU capture retry exception: " + error.what();
+                        srResult.backend = "ncnn-cpu";
+                    }
+                }
+            }
+            if (!srResult.ok || srResult.output.empty()) {
+                const std::string reason = srResult.error.empty()
+                    ? "NCNN returned no capture ROI output" : srResult.error;
+                return fail(reason);
+            }
+            if (srResult.output.type() != CV_8UC3 ||
+                srResult.output.cols != static_cast<int64_t>(roi.width) * baseConfig.scale ||
+                srResult.output.rows != static_cast<int64_t>(roi.height) * baseConfig.scale) {
+                return fail("NCNN capture ROI output dimensions do not match the x4 model contract");
+            }
+            outResult.modelOutputWidth = srResult.output.cols;
+            outResult.modelOutputHeight = srResult.output.rows;
+            outResult.tilesProcessed = srResult.tilesProcessed;
+            outResult.tileMs = srResult.tileMs;
+            outResult.backend = srResult.backend;
+
+            // Strategy: full-resolution ImageCapture + centered, x4 SR ROI.
+            // The model input remains native-resolution (never downscaled).
+            // Downsample only the enhanced ROI to its original location to
+            // composite a full-FOV, source-resolution JPEG without allocating
+            // the prohibited 12,288x16,384 (201 MP) full-frame output.
+            cv::Mat enhancedAtSourceSize;
+            cv::resize(srResult.output, enhancedAtSourceSize,
+                       cv::Size(roi.width, roi.height), 0.0, 0.0,
+                       cv::INTER_AREA);
+            if (enhancedAtSourceSize.empty() ||
+                enhancedAtSourceSize.size() != sourceRoi.size() ||
+                enhancedAtSourceSize.type() != CV_8UC3) {
+                return fail("could not resample enhanced ROI for full-frame composition");
+            }
+            const int featherWidth = std::max(
+                1, std::min(48, std::min(roi.width, roi.height) / 4));
+            for (int y = 0; y < roi.height; ++y) {
+                cv::Vec3b* destination = sourceRoi.ptr<cv::Vec3b>(y);
+                const cv::Vec3b* enhanced = enhancedAtSourceSize.ptr<cv::Vec3b>(y);
+                for (int x = 0; x < roi.width; ++x) {
+                    const int edgeDistance = std::min(
+                        std::min(x, roi.width - 1 - x),
+                        std::min(y, roi.height - 1 - y));
+                    float alpha = 0.80f;
+                    if (edgeDistance < featherWidth) {
+                        const float t = static_cast<float>(edgeDistance) /
+                            static_cast<float>(featherWidth);
+                        const float smooth = t * t * (3.0f - 2.0f * t);
+                        alpha *= smooth;
+                    }
+                    const cv::Vec3b original = destination[x];
+                    for (int channel = 0; channel < 3; ++channel) {
+                        destination[x][channel] = cv::saturate_cast<uint8_t>(
+                            original[channel] * (1.0f - alpha) +
+                            enhanced[x][channel] * alpha);
+                    }
+                }
+            }
+            const double sharpnessAfter = laplacianVariance(sourceRoi);
+            const double sharpnessRatio = sharpnessBefore > 0.0
+                ? sharpnessAfter / sharpnessBefore : -1.0;
+            SR_LOGI("sharpness composite ROI=%dx%d comparison=%dx%d "
+                    "laplacianVarianceBefore=%.4f laplacianVarianceAfter=%.4f "
+                    "afterBeforeRatio=%.4f",
+                    roi.width, roi.height, roi.width, roi.height,
+                    sharpnessBefore, sharpnessAfter, sharpnessRatio);
+
+            const auto encodeStart = std::chrono::steady_clock::now();
+            temporaryOutputPath = outputPath + ".tmp.jpg";
+            std::remove(temporaryOutputPath.c_str());
+            const std::vector<int> jpegOptions = {
+                cv::IMWRITE_JPEG_QUALITY, 95
+            };
+            if (!cv::imwrite(temporaryOutputPath, image, jpegOptions)) {
+                return fail("OpenCV could not encode the enhanced capture JPEG");
+            }
+            if (std::rename(temporaryOutputPath.c_str(), outputPath.c_str()) != 0) {
+                return fail("could not publish the enhanced capture JPEG");
+            }
+            temporaryOutputPath.clear();
+            outResult.encodeMs = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - encodeStart).count();
+            outResult.totalMs = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - totalStart).count();
+            outResult.ok = true;
+            outResult.error.clear();
+            setError("");
+            SR_LOGI("capture-file SR completed source=ImageCapture input=%dx%d "
+                    "roi=%d,%d,%d,%d scale=%d modelOutput=%dx%d fileOutput=%dx%d "
+                    "strategy=center-ROI-composited-to-full-frame tiles=%d "
+                    "backend=%s tileMs=%.3f encodeMs=%.3f totalMs=%.3f "
+                    "bytes=%lld path=%s",
+                    outResult.inputWidth, outResult.inputHeight,
+                    outResult.roiX, outResult.roiY,
+                    outResult.roiWidth, outResult.roiHeight,
+                    baseConfig.scale, outResult.modelOutputWidth,
+                    outResult.modelOutputHeight, outResult.fileOutputWidth,
+                    outResult.fileOutputHeight, outResult.tilesProcessed,
+                    outResult.backend.c_str(), outResult.tileMs,
+                    outResult.encodeMs, outResult.totalMs,
+                    fileSizeOrMinusOne(outputPath), outputPath.c_str());
+            return 0;
+        } catch (const cv::Exception& error) {
+            return fail(std::string("OpenCV capture-file pipeline failed: ") + error.what());
+        } catch (const std::bad_alloc&) {
+            return fail("out of memory during capture-file super-resolution");
+        } catch (const std::exception& error) {
+            return fail(std::string("capture-file super-resolution failed: ") + error.what());
+        } catch (...) {
+            return fail("capture-file super-resolution failed with an unknown exception");
+        }
     }
 
     void shutdownSuperRes() override {

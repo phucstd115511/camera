@@ -193,9 +193,9 @@ jint Java_com_magiccam_native_NativeBridge_nativeSubmitBurst(
     return p->submitBurst(width, height, frames);
 }
 
-// Returns a 4-element jobjectArray:
+// Returns a 4-element jobjectArray even on a merge failure:
 //   [0] Int   framesUsed
-//   [1] Int   fallbackReason (0=merged, 1=single best, 2=empty)
+//   [1] Int   fallbackReason (0=merged, 1=single best, 2=empty/failure)
 //   [2] Double totalMs
 //   [3] String error (or null)
 jobject Java_com_magiccam_native_NativeBridge_nativeAlignAndMerge(
@@ -208,9 +208,8 @@ jobject Java_com_magiccam_native_NativeBridge_nativeAlignAndMerge(
     zoomforge::AlignMergeResult result;
     const int32_t rc = p->alignAndMerge(jobId, result);
     if (rc != 0) {
-        // Any nonzero status is a hard failure; do not surface the default
-        // result struct as if a merge had completed.
-        return nullptr;
+        result.fallbackReason = 2;
+        if (result.error.empty()) result.error = p->lastError();
     }
 
     jclass intCls = env->FindClass("java/lang/Integer");
@@ -443,6 +442,184 @@ jobject Java_com_magiccam_native_NativeBridge_nativeRunSuperResolution(
                                : env->NewStringUTF(result.backend.c_str()));
 
     if (env->ExceptionCheck()) env->ExceptionClear();
+    return arr;
+}
+
+// Run native-resolution ImageCapture SR and write the composited result to a
+// JPEG path. Returns 17 entries matching NativeBridge.ImageFileSuperResResult,
+// including a descriptive error entry when the native pipeline reports failure.
+jobject Java_com_magiccam_native_NativeBridge_nativeRunSuperResolutionFile(
+    JNIEnv* env, jobject self, jlong ptr,
+    jstring inputPath, jstring outputPath, jlong maxOutputPixels) {
+    clearJniException(self, env);
+    (void)ptr;
+    auto* p = pipeline();
+    if (!p) return nullptr;
+    if (!inputPath || !outputPath || maxOutputPixels <= 0) {
+        p->setError("invalid capture-file SR JNI arguments");
+        return nullptr;
+    }
+
+    const char* inputChars = env->GetStringUTFChars(inputPath, nullptr);
+    if (!inputChars) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        p->setError("could not read ImageCapture input path from JNI");
+        return nullptr;
+    }
+    const char* outputChars = env->GetStringUTFChars(outputPath, nullptr);
+    if (!outputChars) {
+        env->ReleaseStringUTFChars(inputPath, inputChars);
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        p->setError("could not read ImageCapture output path from JNI");
+        return nullptr;
+    }
+
+    zoomforge::ImageFileSuperResResult result;
+    const int32_t rc = p->runSuperResolutionFile(
+        inputChars, outputChars, static_cast<std::uint64_t>(maxOutputPixels), result);
+    env->ReleaseStringUTFChars(inputPath, inputChars);
+    env->ReleaseStringUTFChars(outputPath, outputChars);
+    if (rc != 0 || !result.ok) {
+        if (result.error.empty()) result.error = p->lastError();
+        __android_log_print(ANDROID_LOG_ERROR, "MAGICCAM_SR",
+                            "capture-file inference failed reason=%s",
+                            result.error.c_str());
+        if (env->ExceptionCheck()) env->ExceptionClear();
+    }
+
+    jclass objectCls = env->FindClass("java/lang/Object");
+    jclass boolCls = env->FindClass("java/lang/Boolean");
+    jclass intCls = env->FindClass("java/lang/Integer");
+    jclass dblCls = env->FindClass("java/lang/Double");
+    if (!objectCls || !boolCls || !intCls || !dblCls) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return nullptr;
+    }
+    jobjectArray arr = env->NewObjectArray(17, objectCls, nullptr);
+    if (!arr) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return nullptr;
+    }
+    const jmethodID boolCtor = env->GetMethodID(boolCls, "<init>", "(Z)V");
+    const jmethodID intCtor = env->GetMethodID(intCls, "<init>", "(I)V");
+    const jmethodID dblCtor = env->GetMethodID(dblCls, "<init>", "(D)V");
+    if (!boolCtor || !intCtor || !dblCtor) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return nullptr;
+    }
+    const auto setInt = [env, arr, intCls, intCtor](jsize index, jint value) {
+        jobject boxed = env->NewObject(intCls, intCtor, value);
+        env->SetObjectArrayElement(arr, index, boxed);
+        if (boxed) env->DeleteLocalRef(boxed);
+    };
+    const auto setDouble = [env, arr, dblCls, dblCtor](jsize index, jdouble value) {
+        jobject boxed = env->NewObject(dblCls, dblCtor, value);
+        env->SetObjectArrayElement(arr, index, boxed);
+        if (boxed) env->DeleteLocalRef(boxed);
+    };
+
+    jobject boxedOk = env->NewObject(boolCls, boolCtor, result.ok ? JNI_TRUE : JNI_FALSE);
+    env->SetObjectArrayElement(arr, 0, boxedOk);
+    if (boxedOk) env->DeleteLocalRef(boxedOk);
+    setInt(1, result.inputWidth);
+    setInt(2, result.inputHeight);
+    setInt(3, result.roiX);
+    setInt(4, result.roiY);
+    setInt(5, result.roiWidth);
+    setInt(6, result.roiHeight);
+    setInt(7, result.modelOutputWidth);
+    setInt(8, result.modelOutputHeight);
+    setInt(9, result.fileOutputWidth);
+    setInt(10, result.fileOutputHeight);
+    setInt(11, result.tilesProcessed);
+    setDouble(12, result.totalMs);
+    setDouble(13, result.tileMs);
+    setDouble(14, result.encodeMs);
+    env->SetObjectArrayElement(arr, 15,
+        result.backend.empty() ? nullptr : env->NewStringUTF(result.backend.c_str()));
+    env->SetObjectArrayElement(arr, 16,
+        result.error.empty() ? nullptr : env->NewStringUTF(result.error.c_str()));
+
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return nullptr;
+    }
+    return arr;
+}
+
+// Export the stored merge to a JPEG while keeping the native job registered.
+// Returns [ok, width, height, bytes, totalMs, error] so failures do not rely on
+// the pipeline-wide last-error string (SR may run on another thread).
+jobject Java_com_magiccam_native_NativeBridge_nativeExportMergedImageFile(
+    JNIEnv* env, jobject self, jlong ptr, jint jobId,
+    jstring outputPath, jint jpegQuality, jint rotationDegrees,
+    jboolean mirrorHorizontally) {
+    clearJniException(self, env);
+    (void)ptr;
+    auto* p = pipeline();
+    if (!p || !outputPath) return nullptr;
+
+    const char* outputChars = env->GetStringUTFChars(outputPath, nullptr);
+    if (!outputChars) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        p->setError("could not read merged-image output path from JNI");
+        return nullptr;
+    }
+    zoomforge::MergedImageFileResult result;
+    const int32_t rc = p->exportMergedImageFile(
+        jobId, outputChars, jpegQuality, rotationDegrees,
+        static_cast<bool>(mirrorHorizontally), result);
+    env->ReleaseStringUTFChars(outputPath, outputChars);
+    if (rc != 0 || !result.ok) {
+        if (result.error.empty()) result.error = p->lastError();
+        __android_log_print(ANDROID_LOG_ERROR, "ZoomForge/Native",
+                            "merged image export failed job=%d reason=%s",
+                            jobId, result.error.c_str());
+    }
+
+    jclass objectCls = env->FindClass("java/lang/Object");
+    jclass boolCls = env->FindClass("java/lang/Boolean");
+    jclass intCls = env->FindClass("java/lang/Integer");
+    jclass longCls = env->FindClass("java/lang/Long");
+    jclass dblCls = env->FindClass("java/lang/Double");
+    if (!objectCls || !boolCls || !intCls || !longCls || !dblCls) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return nullptr;
+    }
+    jobjectArray arr = env->NewObjectArray(6, objectCls, nullptr);
+    if (!arr) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return nullptr;
+    }
+    const jmethodID boolCtor = env->GetMethodID(boolCls, "<init>", "(Z)V");
+    const jmethodID intCtor = env->GetMethodID(intCls, "<init>", "(I)V");
+    const jmethodID longCtor = env->GetMethodID(longCls, "<init>", "(J)V");
+    const jmethodID dblCtor = env->GetMethodID(dblCls, "<init>", "(D)V");
+    if (!boolCtor || !intCtor || !longCtor || !dblCtor) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return nullptr;
+    }
+    jobject boxedOk = env->NewObject(boolCls, boolCtor, result.ok ? JNI_TRUE : JNI_FALSE);
+    jobject boxedWidth = env->NewObject(intCls, intCtor, result.width);
+    jobject boxedHeight = env->NewObject(intCls, intCtor, result.height);
+    jobject boxedBytes = env->NewObject(longCls, longCtor, static_cast<jlong>(result.bytes));
+    jobject boxedTime = env->NewObject(dblCls, dblCtor, result.totalMs);
+    env->SetObjectArrayElement(arr, 0, boxedOk);
+    env->SetObjectArrayElement(arr, 1, boxedWidth);
+    env->SetObjectArrayElement(arr, 2, boxedHeight);
+    env->SetObjectArrayElement(arr, 3, boxedBytes);
+    env->SetObjectArrayElement(arr, 4, boxedTime);
+    env->SetObjectArrayElement(arr, 5,
+        result.error.empty() ? nullptr : env->NewStringUTF(result.error.c_str()));
+    if (boxedOk) env->DeleteLocalRef(boxedOk);
+    if (boxedWidth) env->DeleteLocalRef(boxedWidth);
+    if (boxedHeight) env->DeleteLocalRef(boxedHeight);
+    if (boxedBytes) env->DeleteLocalRef(boxedBytes);
+    if (boxedTime) env->DeleteLocalRef(boxedTime);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return nullptr;
+    }
     return arr;
 }
 

@@ -59,9 +59,11 @@ data class CameraDescriptor(
 @Parcelize
 data class CaptureResult(
     val sourcePath: String = "",
+    val mergedPath: String = "",
     val enhancedPath: String = "",
     val processingMs: Long = 0,
     val mergeMs: Long = 0,
+    val mergeFallbackReason: String = "",
     val srMs: Long = 0,
     val srBackend: String = "",
     val srTiles: Int = 0,
