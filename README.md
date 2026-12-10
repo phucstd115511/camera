@@ -84,7 +84,9 @@ app/
   `x86_64` packages to enable the real backend.
 - The real `realesr-general-x4v3.param` / `.bin` pair is bundled under
   `app/src/main/assets/magiccam_sr/`, copied to the app cache and SHA-256
-  checked before JNI initialization; no manual model download is required.
+  checked before JNI initialization; size values are diagnostic hints only.
+  The `.param` magic is checked as `7767517`, then NCNN `load_param` and
+  `load_model` return codes are reported separately. No model download is needed.
   Model contract: NCNN input `data`, output `output`, scale 4, tile 256,
   overlap 32, and a 36,000,000 output-pixel safety cap. Vulkan is attempted
   first; NCNN initialization or inference falls back to CPU where possible.
@@ -141,9 +143,11 @@ check the following:
    `Pictures/ZoomForge Cam`.
 4. Without NCNN in the native build, confirm capture still shows the
    original or burst-merged image and Review displays the AI-fallback reason.
-   With NCNN configured, inspect `MAGICCAM_SR` for `init ready`, then
-   `inference succeeded ... backend=... input=... output=... tiles=...` and the
-   Before/After result. Vulkan failures should show a CPU retry; check the
+   With NCNN configured, inspect `MAGICCAM_SR` for
+   `ensureSuperResInitialized: ok=true`, `init ready`, and
+   `runSuperResolution: completed` / `inference succeeded ... backend=...`
+   (including input/output dimensions and tile count).
+   Vulkan failures should show a CPU retry; check the
    final backend. Filter with `adb logcat -s MAGICCAM_SR MagicCam/CameraX`.
 5. Repeat captures and leave/return from Review to check camera release,
    bitmap cleanup and device heat/memory behavior.
@@ -163,5 +167,6 @@ check the following:
 - CameraX device support and Camera2 interop controls vary by vendor.
   Exposure/focus ranges, burst throughput and thermal limits should be validated
   on target devices.
-- JVM unit tests cover the unloaded-native contract and ViewModel logic; they
-  do not replace native/OpenCV tests or a real-device camera test.
+- JVM unit tests cover the unloaded-native contract, bundled-model asset
+  integrity, and ViewModel logic; they do not replace native/OpenCV tests or a
+  real-device camera test.

@@ -22,10 +22,11 @@ class SuperResAssetContractTest {
             .open("magiccam_sr/LICENSE-realesrgan-ncnn-vulkan-MIT.txt")
             .bufferedReader().use { it.readText() }
 
-        assertThat(param.size.toLong()).isEqualTo(SuperResModelSpec.PARAM_BYTES)
-        assertThat(bin.size.toLong()).isEqualTo(SuperResModelSpec.BIN_BYTES)
+        assertThat(param.size.toLong()).isEqualTo(SuperResModelSpec.PARAM_SIZE_HINT_BYTES)
+        assertThat(bin.size.toLong()).isEqualTo(SuperResModelSpec.BIN_SIZE_HINT_BYTES)
         assertThat(sha256(param)).isEqualTo(SuperResModelSpec.PARAM_SHA256)
         assertThat(sha256(bin)).isEqualTo(SuperResModelSpec.BIN_SHA256)
+        assertThat(param.count { it.toInt() == 13 }).isEqualTo(0)
         assertThat(realEsrganLicense).contains("BSD 3-Clause License")
         assertThat(releaseBundleLicense)
             .contains("Copyright (c) 2021 Xintao Wang")
@@ -39,7 +40,7 @@ class SuperResAssetContractTest {
             .map(String::trim)
             .filter(String::isNotEmpty)
             .toList()
-        assertThat(graphLines[0]).isEqualTo("7767517")
+        assertThat(graphLines[0]).isEqualTo(SuperResModelSpec.PARAM_MAGIC)
         assertThat(graphLines[1]).isEqualTo("72 73")
         assertThat(graphLines.size - 2).isEqualTo(72)
         assertThat(graphLines.single { it.startsWith("Input ") }
