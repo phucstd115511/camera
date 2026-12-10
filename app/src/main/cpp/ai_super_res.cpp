@@ -27,6 +27,19 @@
 #include <vector>
 #include <limits>
 
+#if defined(__ANDROID__)
+#include <android/log.h>
+#define SR_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "MAGICCAM_SR", __VA_ARGS__)
+#define SR_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "MAGICCAM_SR", __VA_ARGS__)
+#else
+#define SR_LOGI(...) ((void)0)
+#define SR_LOGE(...) ((void)0)
+#endif
+
+#ifndef ZOOMFORGE_NCNN_VERSION
+#define ZOOMFORGE_NCNN_VERSION "unknown"
+#endif
+
 #ifndef ZOOMFORGE_MAX_TILE_SIZE
 #define ZOOMFORGE_MAX_TILE_SIZE 512
 #endif
@@ -119,10 +132,18 @@ public:
             error_ = "empty model file names";
             return -1;
         }
+        int vulkanDeviceCount = 0;
+#if NCNN_VULKAN
+        vulkanDeviceCount = ncnn::get_gpu_count();
+#endif
+        SR_LOGI("NCNN version=%s Vulkan device count=%d",
+                ZOOMFORGE_NCNN_VERSION, vulkanDeviceCount);
         if (cfg.useGpu) {
 #if NCNN_VULKAN
-            if (ncnn::get_gpu_count() <= 0) {
+            if (vulkanDeviceCount <= 0) {
                 error_ = "NCNN Vulkan requested but no Vulkan GPU is available";
+                SR_LOGE("Vulkan initialization rejected: device count=%d",
+                        vulkanDeviceCount);
                 return -1;
             }
 #else
@@ -166,13 +187,19 @@ public:
         }
 
         const int loadParamResult = net_.load_param(paramPath.c_str());
+        SR_LOGI("load_param path=%s result=%d", paramPath.c_str(), loadParamResult);
         if (loadParamResult != 0) {
+            SR_LOGE("load_param failed: path=%s result=%d",
+                    paramPath.c_str(), loadParamResult);
             error_ = "NCNN load_param failed: path=" + paramPath +
                      " result=" + std::to_string(loadParamResult);
             return -1;
         }
         const int loadModelResult = net_.load_model(binPath.c_str());
+        SR_LOGI("load_model path=%s result=%d", binPath.c_str(), loadModelResult);
         if (loadModelResult != 0) {
+            SR_LOGE("load_model failed: path=%s result=%d",
+                    binPath.c_str(), loadModelResult);
             error_ = "NCNN load_model failed: path=" + binPath +
                      " result=" + std::to_string(loadModelResult);
             return -1;
@@ -226,8 +253,11 @@ public:
                      std::to_string(selfTestOutput.rows) +
                      (inferenceError.empty() ? std::string() :
                       " reason=" + inferenceError);
+            SR_LOGE("%s", error_.c_str());
             return -1;
         }
+        SR_LOGI("NCNN self-test passed input=64x64 output=%dx%d scale=%d",
+                selfTestOutput.cols, selfTestOutput.rows, cfg.scale);
         error_.clear();
         initialized_ = true;
         backend_ = cfg.useGpu ? "ncnn-vulkan" : "ncnn-cpu";

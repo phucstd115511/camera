@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.22)
 project(ZoomForgeNative LANGUAGES CXX)
 
+option(ZOOMFORGE_ALLOW_SR_STUB
+    "Allow building without NCNN; super-resolution will be disabled"
+    OFF)
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -50,17 +54,59 @@ if(ANDROID)
         ${jnigraphics-lib}
     )
 
-    # NCNN is optional. Its package config also wires static Vulkan dependencies.
-    # Without it, ai_super_res.cpp compiles a graceful unavailable-backend stub.
-    if(DEFINED NCNN_DIR AND EXISTS "${NCNN_DIR}/${ANDROID_ABI}/include/ncnn/net.h")
-        find_package(ncnn REQUIRED
-            PATHS "${NCNN_DIR}/${ANDROID_ABI}/lib/cmake/ncnn"
-            NO_DEFAULT_PATH)
-        target_link_libraries(zoomforge_native ncnn)
-        target_compile_definitions(zoomforge_native PRIVATE ZOOMFORGE_HAVE_NCNN=1)
-        message(STATUS "NCNN enabled: ${NCNN_DIR}/${ANDROID_ABI}")
+    # Resolve NCNN from its SDK root and this Android ABI. Bypass the Android
+    # toolchain's package-root re-rooting so ncnn_DIR is honored as an exact path.
+    set(_ncnn_root "")
+    if(DEFINED NCNN_DIR AND NOT "${NCNN_DIR}" STREQUAL "")
+        if(IS_ABSOLUTE "${NCNN_DIR}")
+            get_filename_component(_ncnn_root "${NCNN_DIR}" ABSOLUTE)
+        else()
+            get_filename_component(_repo_root "${CMAKE_CURRENT_LIST_DIR}/../../../.." ABSOLUTE)
+            get_filename_component(_ncnn_root "${NCNN_DIR}" ABSOLUTE BASE_DIR "${_repo_root}")
+        endif()
+        set(NCNN_DIR "${_ncnn_root}")
+    endif()
+
+    if(_ncnn_root STREQUAL "")
+        set(_ncnn_abi_dir "<NCNN_DIR unset>/${ANDROID_ABI}")
+        set(_ncnn_package_dir "<NCNN_DIR unset>/${ANDROID_ABI}/lib/cmake/ncnn")
+        set(_ncnn_header "<NCNN_DIR unset>/${ANDROID_ABI}/include/ncnn/net.h")
     else()
-        message(STATUS "NCNN not found — compiling SR stub; AI enhancement is disabled in this binary")
+        set(_ncnn_abi_dir "${NCNN_DIR}/${ANDROID_ABI}")
+        set(_ncnn_package_dir "${NCNN_DIR}/${ANDROID_ABI}/lib/cmake/ncnn")
+        set(_ncnn_header "${NCNN_DIR}/${ANDROID_ABI}/include/ncnn/net.h")
+    endif()
+
+    if(_ncnn_root)
+        set(ncnn_DIR "${NCNN_DIR}/${ANDROID_ABI}/lib/cmake/ncnn" CACHE PATH "" FORCE)
+    else()
+        set(ncnn_DIR "" CACHE PATH "" FORCE)
+    endif()
+    file(GLOB _ncnn_package_configs LIST_DIRECTORIES FALSE
+        "${ncnn_DIR}/ncnnConfig.cmake"
+        "${ncnn_DIR}/ncnn-config.cmake")
+
+    if(_ncnn_root AND EXISTS "${_ncnn_header}" AND _ncnn_package_configs)
+        find_package(ncnn REQUIRED NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
+        target_link_libraries(zoomforge_native ncnn)
+        if(DEFINED NCNN_VERSION AND NOT "${NCNN_VERSION}" STREQUAL "")
+            set(_ncnn_version "${NCNN_VERSION}")
+        elseif(DEFINED ncnn_VERSION AND NOT "${ncnn_VERSION}" STREQUAL "")
+            set(_ncnn_version "${ncnn_VERSION}")
+        else()
+            set(_ncnn_version "unknown")
+        endif()
+        target_compile_definitions(zoomforge_native PRIVATE
+            ZOOMFORGE_HAVE_NCNN=1
+            "ZOOMFORGE_NCNN_VERSION=\"${_ncnn_version}\"")
+        message(STATUS "NCNN enabled: ${_ncnn_abi_dir}")
+        message(STATUS "NCNN package version: ${_ncnn_version}")
+    elseif(ZOOMFORGE_ALLOW_SR_STUB)
+        message(WARNING
+            "NCNN package not found; compiling the SR stub. Checked header='${_ncnn_header}' and package='${_ncnn_package_dir}'.")
+    else()
+        message(FATAL_ERROR
+            "NCNN package not found. Checked root='${_ncnn_root}', ABI='${ANDROID_ABI}', header='${_ncnn_header}', and package='${_ncnn_package_dir}'. Set ncnn.dir to the NCNN SDK root or enable -DZOOMFORGE_ALLOW_SR_STUB=ON.")
     endif()
 
     # Prevent model-specific configurations from allocating oversized tiles.
