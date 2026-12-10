@@ -298,6 +298,7 @@ void Java_com_magiccam_native_NativeBridge_nativeFreeHandle(
 jint Java_com_magiccam_native_NativeBridge_nativeInitSuperRes(
     JNIEnv* env, jobject self, jlong ptr,
     jstring modelDir, jstring paramName, jstring binName,
+    jstring inputBlobName, jstring outputBlobName, jlong maxOutputPixels,
     jint scale, jint tileSize, jint overlap, jint numThreads,
     jboolean useGpu, jfloat claheClip, jint claheGrid,
     jfloat sharpenAmount) {
@@ -306,6 +307,13 @@ jint Java_com_magiccam_native_NativeBridge_nativeInitSuperRes(
     (void)ptr;
     auto* p = pipeline();
     if (!p) return -1;
+    if (maxOutputPixels <= 0) {
+        p->setError("invalid super-resolution output-pixel limit");
+        __android_log_print(ANDROID_LOG_ERROR, "MAGICCAM_SR",
+                            "init failed: maxOutputPixels=%lld",
+                            static_cast<long long>(maxOutputPixels));
+        return -1;
+    }
 
     zoomforge::SuperResConfig cfg;
     cfg.scale = scale;
@@ -313,6 +321,7 @@ jint Java_com_magiccam_native_NativeBridge_nativeInitSuperRes(
     cfg.overlap = overlap;
     cfg.numThreads = numThreads;
     cfg.useGpu = static_cast<bool>(useGpu);
+    cfg.maxOutputPixels = static_cast<std::uint64_t>(maxOutputPixels);
     cfg.claheClip = claheClip;
     cfg.claheGrid = claheGrid;
     cfg.sharpenAmount = sharpenAmount;
@@ -320,28 +329,58 @@ jint Java_com_magiccam_native_NativeBridge_nativeInitSuperRes(
     const char* md = modelDir ? env->GetStringUTFChars(modelDir, nullptr) : nullptr;
     const char* pn = paramName ? env->GetStringUTFChars(paramName, nullptr) : nullptr;
     const char* bn = binName ? env->GetStringUTFChars(binName, nullptr) : nullptr;
-    if (!md || !pn || !bn) {
+    const char* in = inputBlobName ? env->GetStringUTFChars(inputBlobName, nullptr) : nullptr;
+    const char* out = outputBlobName ? env->GetStringUTFChars(outputBlobName, nullptr) : nullptr;
+    if (!md || !pn || !bn || !in || !out) {
         if (md) env->ReleaseStringUTFChars(modelDir, md);
         if (pn) env->ReleaseStringUTFChars(paramName, pn);
         if (bn) env->ReleaseStringUTFChars(binName, bn);
+        if (in) env->ReleaseStringUTFChars(inputBlobName, in);
+        if (out) env->ReleaseStringUTFChars(outputBlobName, out);
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        p->setError("could not read SR model paths/blob names from JNI");
+        __android_log_print(ANDROID_LOG_ERROR, "MAGICCAM_SR",
+                            "init failed: could not read JNI model configuration");
         return -1;
     }
+    cfg.inputBlobName = in;
+    cfg.outputBlobName = out;
 
     const int32_t rc = p->initSuperRes(md, pn, bn, cfg);
     if (rc == 0) {
-        __android_log_print(ANDROID_LOG_INFO, "MagicCam/Native",
-                            "SR init succeeded: %s (scale=%d tile=%d overlap=%d)",
-                            pn, cfg.scale, cfg.tileSize, cfg.overlap);
+        __android_log_print(ANDROID_LOG_INFO, "MAGICCAM_SR",
+                            "init succeeded: model=%s param=%s bin=%s input=%s output=%s "
+                            "scale=%d tile=%d overlap=%d maxOutputPixels=%lld backend=%s",
+                            md, pn, bn, in, out, cfg.scale, cfg.tileSize, cfg.overlap,
+                            static_cast<long long>(cfg.maxOutputPixels),
+                            cfg.useGpu ? "vulkan-requested" : "cpu");
     } else {
         const std::string reason = p->lastError();
-        __android_log_print(ANDROID_LOG_ERROR, "MagicCam/Native",
-                            "SR init failed: %s", reason.c_str());
+        __android_log_print(ANDROID_LOG_ERROR, "MAGICCAM_SR",
+                            "init failed: model=%s param=%s bin=%s reason=%s",
+                            md, pn, bn, reason.c_str());
     }
     env->ReleaseStringUTFChars(modelDir, md);
     env->ReleaseStringUTFChars(paramName, pn);
     env->ReleaseStringUTFChars(binName, bn);
+    env->ReleaseStringUTFChars(inputBlobName, in);
+    env->ReleaseStringUTFChars(outputBlobName, out);
     if (env->ExceptionCheck()) env->ExceptionClear();
     return rc;
+}
+
+jstring Java_com_magiccam_native_NativeBridge_nativeGetLastError(
+    JNIEnv* env, jobject self, jlong ptr) {
+    clearJniException(self, env);
+    (void)ptr;
+    auto* p = pipeline();
+    const std::string error = p ? p->lastError() : "native pipeline unavailable";
+    jstring result = env->NewStringUTF(error.c_str());
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return nullptr;
+    }
+    return result;
 }
 
 // Run super-resolution on a stored job. Returns a 5-element jobjectArray:
@@ -363,8 +402,8 @@ jobject Java_com_magiccam_native_NativeBridge_nativeRunSuperResolution(
     const int32_t rc = p->runSuperResolution(jobId, result);
     if (rc != 0 && !result.ok) {
         const std::string reason = !result.error.empty() ? result.error : p->lastError();
-        __android_log_print(ANDROID_LOG_ERROR, "MagicCam/Native",
-                            "SR inference failed: %s", reason.c_str());
+        __android_log_print(ANDROID_LOG_ERROR, "MAGICCAM_SR",
+                            "inference failed: %s", reason.c_str());
         if (env->ExceptionCheck()) env->ExceptionClear();
         return nullptr;
     }
@@ -412,11 +451,20 @@ jobject Java_com_magiccam_native_NativeBridge_nativeRetrieveMergedBitmap(
     auto* p = pipeline();
     if (!p) return nullptr;
 
+    const auto logBitmapFailure = [p, jobId](const std::string& reason) {
+        p->setError(reason);
+        __android_log_print(ANDROID_LOG_ERROR, "MAGICCAM_SR",
+                            "bitmap retrieval failed job=%d reason=%s",
+                            jobId, reason.c_str());
+    };
     std::vector<uint8_t> pixels;
     int32_t w = 0, h = 0;
     const int32_t rc = p->retrieveMergedBitmap(jobId, pixels, w, h);
     if (rc != 0 || w <= 0 || h <= 0 || pixels.empty()) {
         if (env->ExceptionCheck()) env->ExceptionClear();
+        const std::string reason = p->lastError().empty()
+            ? "native pipeline returned an empty merged bitmap" : p->lastError();
+        logBitmapFailure(reason);
         return nullptr;
     }
 
@@ -426,26 +474,42 @@ jobject Java_com_magiccam_native_NativeBridge_nativeRetrieveMergedBitmap(
     // AndroidBitmap_lockPixels and honour AndroidBitmapInfo.stride, which is
     // frequently != width*4 on real devices (row alignment).
     jclass bitmapCls = env->FindClass("android/graphics/Bitmap");
-    if (!bitmapCls) { env->ExceptionClear(); return nullptr; }
+    if (!bitmapCls) {
+        env->ExceptionClear();
+        logBitmapFailure("could not resolve android.graphics.Bitmap");
+        return nullptr;
+    }
 
     jmethodID createMethod = env->GetStaticMethodID(
         bitmapCls, "createBitmap",
         "(IILandroid/graphics/Bitmap$Config;)Landroid/graphics/Bitmap;");
-    if (!createMethod) { env->ExceptionClear(); env->DeleteLocalRef(bitmapCls); return nullptr; }
+    if (!createMethod) {
+        env->ExceptionClear();
+        env->DeleteLocalRef(bitmapCls);
+        logBitmapFailure("could not resolve Bitmap.createBitmap");
+        return nullptr;
+    }
 
     jclass configCls = env->FindClass("android/graphics/Bitmap$Config");
-    if (!configCls) { env->ExceptionClear(); env->DeleteLocalRef(bitmapCls); return nullptr; }
+    if (!configCls) {
+        env->ExceptionClear();
+        env->DeleteLocalRef(bitmapCls);
+        logBitmapFailure("could not resolve Bitmap.Config");
+        return nullptr;
+    }
     jfieldID argbField = env->GetStaticFieldID(
         configCls, "ARGB_8888", "Landroid/graphics/Bitmap$Config;");
     if (!argbField) {
         env->ExceptionClear();
         env->DeleteLocalRef(configCls); env->DeleteLocalRef(bitmapCls);
+        logBitmapFailure("could not resolve Bitmap.Config.ARGB_8888");
         return nullptr;
     }
     jobject config = env->GetStaticObjectField(configCls, argbField);
     if (!config) {
         env->ExceptionClear();
         env->DeleteLocalRef(configCls); env->DeleteLocalRef(bitmapCls);
+        logBitmapFailure("could not read Bitmap.Config.ARGB_8888");
         return nullptr;
     }
 
@@ -454,8 +518,10 @@ jobject Java_com_magiccam_native_NativeBridge_nativeRetrieveMergedBitmap(
     env->DeleteLocalRef(configCls);
     env->DeleteLocalRef(bitmapCls);
     if (!bitmap || env->ExceptionCheck()) {
+        const std::string reason = "Bitmap allocation failed (possible memory pressure/OOM)";
         env->ExceptionClear();
         if (bitmap) env->DeleteLocalRef(bitmap);
+        logBitmapFailure(reason);
         return nullptr;
     }
 
@@ -466,6 +532,7 @@ jobject Java_com_magiccam_native_NativeBridge_nativeRetrieveMergedBitmap(
         static_cast<int32_t>(info.height) != h) {
         env->ExceptionClear();
         env->DeleteLocalRef(bitmap);
+        logBitmapFailure("Android Bitmap info/format did not match the native SR output");
         return nullptr;
     }
 
@@ -473,6 +540,7 @@ jobject Java_com_magiccam_native_NativeBridge_nativeRetrieveMergedBitmap(
     if (AndroidBitmap_lockPixels(env, bitmap, &dstPixels) < 0 || !dstPixels) {
         env->ExceptionClear();
         env->DeleteLocalRef(bitmap);
+        logBitmapFailure("AndroidBitmap_lockPixels failed");
         return nullptr;
     }
 
@@ -491,6 +559,8 @@ jobject Java_com_magiccam_native_NativeBridge_nativeRetrieveMergedBitmap(
 
     if (env->ExceptionCheck()) {
         env->ExceptionClear();
+        env->DeleteLocalRef(bitmap);
+        logBitmapFailure("exception after copying pixels into the Android Bitmap");
         return nullptr;
     }
     return bitmap;

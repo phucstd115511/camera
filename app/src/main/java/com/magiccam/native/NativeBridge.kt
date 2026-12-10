@@ -19,6 +19,7 @@ import android.util.Log
 object NativeBridge {
 
     private const val TAG = "MagicCam/Native"
+    private const val SR_TAG = "MAGICCAM_SR"
     @Volatile private var loaded = false
     @Volatile private var nativePtr: Long = 0L
 
@@ -151,22 +152,37 @@ object NativeBridge {
         modelDir: String,
         paramName: String,
         binName: String,
+        inputBlobName: String,
+        outputBlobName: String,
         scale: Int,
         tileSize: Int,
         overlap: Int,
         numThreads: Int,
         useGpu: Boolean,
+        maxOutputPixels: Long,
         claheClip: Float,
         claheGrid: Int,
         sharpenAmount: Float
     ): Boolean {
-        if (!isLoaded()) return false
+        if (!isLoaded()) {
+            Log.e(SR_TAG, "init skipped: native library/pipeline is not loaded")
+            return false
+        }
         val rc = nativeInitSuperRes(
-            nativePtr, modelDir, paramName, binName,
-            scale, tileSize, overlap, numThreads, useGpu,
+            nativePtr, modelDir, paramName, binName, inputBlobName, outputBlobName,
+            maxOutputPixels, scale, tileSize, overlap, numThreads, useGpu,
             claheClip, claheGrid, sharpenAmount
         )
+        if (rc != 0) Log.e(SR_TAG, "init failed: ${lastSuperResError() ?: "native error unavailable"}")
         return rc == 0
+    }
+
+    /** Last SR/native pipeline error, for diagnostics and a useful fallback reason. */
+    fun lastSuperResError(): String? {
+        if (!isLoaded()) return "native bridge is not loaded"
+        return runCatching { nativeGetLastError(nativePtr) }
+            .getOrNull()
+            ?.takeIf { it.isNotBlank() }
     }
 
     /**
@@ -174,8 +190,14 @@ object NativeBridge {
      * Returns null on hard failure; otherwise a [SuperResResult].
      */
     fun runSuperResolution(jobId: Int): SuperResResult? {
-        if (!isLoaded()) return null
-        val arr = nativeRunSuperResolution(nativePtr, jobId) ?: return null
+        if (!isLoaded()) {
+            Log.e(SR_TAG, "inference skipped: native library/pipeline is not loaded")
+            return null
+        }
+        val arr = nativeRunSuperResolution(nativePtr, jobId) ?: run {
+            Log.e(SR_TAG, "inference returned no result: ${lastSuperResError() ?: "native error unavailable"}")
+            return null
+        }
         val ok = (arr[0] as? Boolean) ?: false
         val tiles = (arr[1] as? Number)?.toInt() ?: 0
         val totalMs = (arr[2] as? Number)?.toDouble() ?: 0.0
@@ -196,8 +218,15 @@ object NativeBridge {
      * returned Bitmap and must recycle it.
      */
     fun retrieveMergedBitmap(jobId: Int): Bitmap? {
-        if (!isLoaded()) return null
-        return nativeRetrieveMergedBitmap(nativePtr, jobId)
+        if (!isLoaded()) {
+            Log.e(SR_TAG, "bitmap retrieval skipped for job=$jobId: native bridge is not loaded")
+            return null
+        }
+        return nativeRetrieveMergedBitmap(nativePtr, jobId).also { bitmap ->
+            if (bitmap == null) {
+                Log.e(SR_TAG, "bitmap retrieval failed for job=$jobId: ${lastSuperResError() ?: "native error unavailable"}")
+            }
+        }
     }
 
     /** Drops the NCNN network: weights, Vulkan/CPU allocator caches. */
@@ -230,10 +259,12 @@ object NativeBridge {
     private external fun nativeFreeHandle(ptr: Long, handle: Long)
     private external fun nativeInitSuperRes(
         ptr: Long, modelDir: String, paramName: String, binName: String,
+        inputBlobName: String, outputBlobName: String, maxOutputPixels: Long,
         scale: Int, tileSize: Int, overlap: Int, numThreads: Int,
         useGpu: Boolean, claheClip: Float, claheGrid: Int,
         sharpenAmount: Float
     ): Int
+    private external fun nativeGetLastError(ptr: Long): String?
     private external fun nativeRunSuperResolution(ptr: Long, jobId: Int): Array<Any>?
     private external fun nativeRetrieveMergedBitmap(ptr: Long, jobId: Int): Bitmap?
     private external fun nativeReleaseJob(ptr: Long, jobId: Int)

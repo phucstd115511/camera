@@ -2,12 +2,14 @@
 //
 // Build requirements:
 //   * NCNN Android SDK (https://github.com/Tencent/ncnn) linked via CMake.
-//   * Vulkan SDK / ANativeWindow GPU path optional; CPU fallback always works.
+//   * Vulkan is preferred; the app retries a CPU-only NCNN build/backend if
+//     Vulkan is unavailable or inference fails.
 //
-// This TU is #ifdef-guarded so the host build (no NCNN) still compiles —
-// the factory returns nullptr and callers degrade gracefully.
+// This TU is #ifdef-guarded so the build without NCNN still compiles and
+// returns a descriptive stub engine for the graceful non-AI fallback.
 
 #include "ai_super_res.h"
+#include "super_res_model_contract.h"
 
 #include <opencv2/imgproc.hpp>
 #include <opencv2/photo.hpp>
@@ -19,7 +21,9 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
+#include <limits>
 
 #ifndef ZOOMFORGE_MAX_TILE_SIZE
 #define ZOOMFORGE_MAX_TILE_SIZE 512
@@ -29,6 +33,9 @@
 #include <ncnn/net.h>
 #include <ncnn/mat.h>
 #include <ncnn/option.h>
+#if NCNN_VULKAN
+#include <ncnn/gpu.h>
+#endif
 #endif
 
 namespace {
@@ -58,29 +65,26 @@ cv::Mat applyClahe(const cv::Mat& bgr, float clip, int grid) {
     if (bgr.empty()) return bgr;
     cv::Mat lab;
     cv::cvtColor(bgr, lab, cv::COLOR_BGR2Lab);
-    std::vector<cv::Mat> channels;
-    cv::split(lab, channels);
+    cv::Mat lightness;
+    cv::extractChannel(lab, lightness, 0);
     cv::Ptr<cv::CLAHE> clahe = cv::createCLAHE();
     clahe->setClipLimit(clip);
     clahe->setTilesGridSize(cv::Size(grid, grid));
-    clahe->apply(channels[0], channels[0]);
-    cv::merge(channels, lab);
+    clahe->apply(lightness, lightness);
+    cv::insertChannel(lightness, lab, 0);
     cv::Mat out;
     cv::cvtColor(lab, out, cv::COLOR_Lab2BGR);
     return out;
 }
 
-// Unsharp mask: out = img + amount * (img - blurred).
+// Unsharp mask: out = img + amount * (img - blurred). Keep the operation in
+// 8-bit space so a large x4 output does not allocate full-frame float copies.
 cv::Mat applyUnsharp(const cv::Mat& bgr, float amount) {
     if (bgr.empty() || amount <= 0.0f) return bgr;
     cv::Mat blur;
     cv::GaussianBlur(bgr, blur, cv::Size(0, 0), 1.0);
     cv::Mat out;
-    bgr.convertTo(out, CV_32FC3);
-    cv::Mat blur32;
-    blur.convertTo(blur32, CV_32FC3);
-    out = out + amount * (out - blur32);
-    out.convertTo(out, CV_8UC3);
+    cv::addWeighted(bgr, 1.0 + amount, blur, -amount, 0.0, out, CV_8U);
     return out;
 }
 
@@ -103,11 +107,27 @@ public:
                  const std::string& binName,
                  const SuperResConfig& cfg) override {
         std::lock_guard<std::mutex> lk(m_);
+        net_.clear();
+        initialized_ = false;
+        backend_.clear();
+        inputName_.clear();
+        outputName_.clear();
+        error_.clear();
         if (paramName.empty() || binName.empty()) {
             error_ = "empty model file names";
             return -1;
         }
-        net_.clear();
+        if (cfg.useGpu) {
+#if NCNN_VULKAN
+            if (ncnn::get_gpu_count() <= 0) {
+                error_ = "NCNN Vulkan requested but no Vulkan GPU is available";
+                return -1;
+            }
+#else
+            error_ = "NCNN was built without Vulkan support";
+            return -1;
+#endif
+        }
 
         ncnn::Option opt;
         opt.num_threads = cfg.numThreads;
@@ -167,11 +187,33 @@ public:
             res.error = "invalid input (need CV_8UC3 BGR)";
             return res;
         }
+        error_.clear();
         if (cfg.scale <= 0 || cfg.scale > 8 ||
             cfg.tileSize <= 0 || cfg.tileSize > ZOOMFORGE_MAX_TILE_SIZE ||
             cfg.overlap < 0 || cfg.overlap >= cfg.tileSize || cfg.numThreads <= 0 ||
+            cfg.maxOutputPixels == 0 ||
             (cfg.claheClip > 0.0f && cfg.claheGrid <= 0)) {
             res.error = "invalid super-resolution scale/tile/post-processing config";
+            return res;
+        }
+        if (!superResOutputPixelsWithinLimit(inputBgr.cols, inputBgr.rows,
+                                             cfg.scale, cfg.maxOutputPixels)) {
+            const std::uint64_t outputWidth =
+                static_cast<std::uint64_t>(inputBgr.cols) * cfg.scale;
+            const std::uint64_t outputHeight =
+                static_cast<std::uint64_t>(inputBgr.rows) * cfg.scale;
+            std::uint64_t outputPixels = std::numeric_limits<std::uint64_t>::max();
+            if (outputHeight != 0 &&
+                outputWidth <= std::numeric_limits<std::uint64_t>::max() / outputHeight) {
+                outputPixels = outputWidth * outputHeight;
+            }
+            res.error = "SR output pixel guard rejected " +
+                        std::to_string(inputBgr.cols) + "x" +
+                        std::to_string(inputBgr.rows) + " -> " +
+                        std::to_string(outputWidth) + "x" +
+                        std::to_string(outputHeight) + " (" +
+                        std::to_string(outputPixels) + " pixels; limit=" +
+                        std::to_string(cfg.maxOutputPixels) + ")";
             return res;
         }
 
@@ -187,8 +229,8 @@ public:
         // Accumulation canvas is sized from the model's actual first-tile
         // output. The observed scale must match cfg.scale before any blending.
         int scale = 0;
-        cv::Mat accum;
-        cv::Mat weight;
+        cv::Mat accum;  // CV_8UC3 running weighted mean (lower memory than float RGB)
+        cv::Mat weight; // CV_32FC1 sum of tile weights
 
         int tilesProcessed = 0;
         const int stride = std::max(1, tile - overlap);
@@ -203,7 +245,7 @@ public:
                 cv::Mat tileIn = inputBgr(cv::Rect(x, y, tw, th));
                 cv::Mat tileOut = runTile(tileIn);
                 if (tileOut.empty()) {
-                    res.error = "tile inference failed";
+                    res.error = error_.empty() ? "tile inference failed" : error_;
                     return res;
                 }
 
@@ -212,8 +254,9 @@ public:
                 if (scale == 0) {
                     // Derive the actual model output factor and require it to
                     // match the selected model's configured scale.
-                    scale = tow / tw;
-                    if (scale < 1 || scale > 8 || tow != tw * scale || toh != th * scale) {
+                    scale = (tw > 0 && tow % tw == 0) ? tow / tw : 0;
+                    if (scale < 1 || scale > 8 ||
+                        !superResOutputScaleMatches(tw, th, tow, toh, scale)) {
                         res.error = "model output " + std::to_string(tow) + "x" +
                                     std::to_string(toh) + " is not an integer " +
                                     "upscale of the " + std::to_string(tw) + "x" +
@@ -227,10 +270,10 @@ public:
                         return res;
                     }
                     accum = cv::Mat::zeros(inputBgr.rows * scale,
-                                           inputBgr.cols * scale, CV_32FC3);
+                                           inputBgr.cols * scale, CV_8UC3);
                     weight = cv::Mat::zeros(inputBgr.rows * scale,
                                             inputBgr.cols * scale, CV_32FC1);
-                } else if (tow != tw * scale || toh != th * scale) {
+                } else if (!superResOutputScaleMatches(tw, th, tow, toh, scale)) {
                     res.error = "model output scale changed between tiles";
                     return res;
                 }
@@ -244,7 +287,7 @@ public:
                 // Feather weights for this tile's overlap region.
                 // Only edges that actually abut a neighbouring tile are
                 // feathered: feathering the canvas border would drive the
-                // accumulated weight to 0 there and blow up the divide.
+                // accumulated weight to 0 there.
                 cv::Mat wmask = cv::Mat::ones(toh, tow, CV_32FC1);
                 const float o = static_cast<float>(overlap) * scale;
                 const bool hasLeft = overlap > 0 && x > 0;
@@ -272,16 +315,31 @@ public:
                     wmask = wy * wx;
                 }
 
-                cv::Mat weightChannels[] = {wmask, wmask, wmask};
-                cv::Mat wmask3;
-                cv::merge(weightChannels, 3, wmask3);
-
-                cv::Mat f32;
-                tileOut.convertTo(f32, CV_32FC3);
-                cv::Mat roi = accum(cv::Rect(ox, oy, tow, toh));
-                cv::Mat wroi = weight(cv::Rect(ox, oy, tow, toh));
-                roi += f32.mul(wmask3);
-                wroi += wmask;
+                cv::Mat imageRoi = accum(cv::Rect(ox, oy, tow, toh));
+                cv::Mat weightRoi = weight(cv::Rect(ox, oy, tow, toh));
+                for (int row = 0; row < toh; ++row) {
+                    cv::Vec3b* dst = imageRoi.ptr<cv::Vec3b>(row);
+                    const cv::Vec3b* src = tileOut.ptr<cv::Vec3b>(row);
+                    float* accumulatedWeights = weightRoi.ptr<float>(row);
+                    const float* newWeights = wmask.ptr<float>(row);
+                    for (int col = 0; col < tow; ++col) {
+                        const float previousWeight = accumulatedWeights[col];
+                        const float incomingWeight = newWeights[col];
+                        const float totalWeight = previousWeight + incomingWeight;
+                        if (previousWeight <= 0.0f) {
+                            dst[col] = src[col];
+                        } else if (incomingWeight > 0.0f) {
+                            const float previousRatio = previousWeight / totalWeight;
+                            const float incomingRatio = incomingWeight / totalWeight;
+                            for (int channel = 0; channel < 3; ++channel) {
+                                dst[col][channel] = cv::saturate_cast<unsigned char>(
+                                    dst[col][channel] * previousRatio +
+                                    src[col][channel] * incomingRatio);
+                            }
+                        }
+                        accumulatedWeights[col] = totalWeight;
+                    }
+                }
                 ++tilesProcessed;
             }
         }
@@ -291,20 +349,11 @@ public:
             res.error = "no tile produced output";
             return res;
         }
-
-        // Normalise by accumulated weight. Pixels no tile covered would
-        // otherwise divide to black; clamp the divisor instead.
-        cv::Mat safeWeight;
-        cv::max(weight, 1e-6f, safeWeight);
-        cv::Mat weightChannels[] = {safeWeight, safeWeight, safeWeight};
-        cv::Mat safeWeight3;
-        cv::merge(weightChannels, 3, safeWeight3);
-        cv::divide(accum, safeWeight3, accum);
-        accum.convertTo(accum, CV_8UC3);
+        weight.release();
 
         // --- Post-processing ------------------------------------------------
         const double t2 = nowMs();
-        cv::Mat post = accum;
+        cv::Mat post = std::move(accum);
         if (cfg.claheClip > 0.0f) {
             post = applyClahe(post, cfg.claheClip, cfg.claheGrid);
         }
@@ -313,7 +362,7 @@ public:
         }
         res.postMs = nowMs() - t2;
 
-        res.output = post;
+        res.output = std::move(post);
         res.ok = true;
         res.totalMs = nowMs() - t0;
         res.tilesProcessed = tilesProcessed;
@@ -350,19 +399,28 @@ private:
     cv::Mat runTile(const cv::Mat& tileIn) {
         const int w = tileIn.cols;
         const int h = tileIn.rows;
-        if (tileIn.type() != CV_8UC3 || w <= 0 || h <= 0) return cv::Mat();
+        if (tileIn.type() != CV_8UC3 || w <= 0 || h <= 0) {
+            error_ = "invalid inference tile (need CV_8UC3 BGR)";
+            return cv::Mat();
+        }
 
         // BGR uint8 -> RGB float, 0..255, planar inside ncnn.
         ncnn::Mat in = ncnn::Mat::from_pixels(
             tileIn.data, ncnn::Mat::PIXEL_BGR2RGB, w, h);
-        if (in.empty()) return cv::Mat();
+        if (in.empty()) {
+            error_ = "NCNN could not convert the input tile to a tensor";
+            return cv::Mat();
+        }
         in *= 1.0f / 255.0f;  // normalise to [0, 1]
 
         ncnn::Extractor ex = net_.create_extractor();
-        ex.input(inputName_.c_str(), in);
+        if (ex.input(inputName_.c_str(), in) != 0) {
+            error_ = "input failed for blob " + inputName_;
+            return cv::Mat();
+        }
         ncnn::Mat out;
         if (ex.extract(outputName_.c_str(), out) != 0 || out.empty()) {
-            error_ = "extract failed for layer " + outputName_;
+            error_ = "extract failed for blob " + outputName_;
             return cv::Mat();
         }
         // Models disagree on output range: some emit [0,1], some [0,255].
