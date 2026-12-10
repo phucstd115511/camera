@@ -78,6 +78,9 @@ open class CameraEngine(
     private var imageReader: ImageReader? = null
     private var previewSurface: Surface? = null
     private var previewTexture: SurfaceTexture? = null
+    private var previewViewWidth = 0
+    private var previewViewHeight = 0
+    @Volatile private var previewDisplayRotation = android.view.Surface.ROTATION_0
     private var openingCameraId: String? = null
 
     private var characteristics: CameraCharacteristics? = null
@@ -110,7 +113,7 @@ open class CameraEngine(
                     characteristics = c
                     val facing = c.get(CameraCharacteristics.LENS_FACING)
                         ?: CameraCharacteristics.LENS_FACING_BACK
-                    val maxZoom = zoomRangeOf(c)?.upper ?: 1.0f
+                    val maxZoom = zoomMaxOf(c)
                     CameraDescriptor(
                         id = id,
                         lensFacing = facing,
@@ -143,8 +146,17 @@ open class CameraEngine(
      * any Preview surface (SurfaceView, MediaCodec input).
      */
     /** The engine takes ownership of [surface] until it is replaced. */
-    fun attachSurface(surface: Surface, texture: SurfaceTexture? = null) {
+    fun attachSurface(
+        surface: Surface,
+        texture: SurfaceTexture? = null,
+        viewWidth: Int = 0,
+        viewHeight: Int = 0,
+        displayRotation: Int = android.view.Surface.ROTATION_0
+    ) {
         cameraHandler.post {
+            if (viewWidth > 0) previewViewWidth = viewWidth
+            if (viewHeight > 0) previewViewHeight = viewHeight
+            previewDisplayRotation = displayRotation
             if (previewSurface === surface) return@post
             val oldSurface = previewSurface
             try { session?.close() } catch (_: Exception) {}
@@ -153,6 +165,16 @@ open class CameraEngine(
             previewTexture = texture
             try { oldSurface?.release() } catch (_: Exception) {}
             createSession()
+        }
+    }
+
+    /** Updates display geometry used for preview framing and saved-photo orientation. */
+    fun updatePreviewViewport(width: Int, height: Int, displayRotation: Int) {
+        if (width <= 0 || height <= 0) return
+        cameraHandler.post {
+            previewViewWidth = width
+            previewViewHeight = height
+            previewDisplayRotation = displayRotation
         }
     }
 
@@ -226,7 +248,10 @@ open class CameraEngine(
                             selectedCameraId = cameraId,
                             zoomMin = getZoomMin(),
                             zoomMax = getZoomMax(),
-                            zoomRatio = getZoomMin(),
+                            zoomRatio = 1.0f.coerceIn(getZoomMin(), getZoomMax()),
+                            sensorOrientation = characteristics?.get(
+                                CameraCharacteristics.SENSOR_ORIENTATION
+                            ) ?: 90,
                             lastError = null
                         )
                     }
@@ -262,8 +287,44 @@ open class CameraEngine(
         }
     }
 
-    /** Choose a supported YUV size nearest the 1080p 16:9 target. */
-    private fun chooseCaptureSize(): android.util.Size {
+    /** Pick a supported SurfaceTexture stream that matches the visible viewfinder. */
+    private fun choosePreviewSize(): android.util.Size {
+        val supported = characteristics
+            ?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            ?.getOutputSizes(SurfaceTexture::class.java)
+            ?.filter { it.width > 0 && it.height > 0 }
+            .orEmpty()
+        if (supported.isEmpty()) return chooseCaptureSize()
+
+        val viewWidth = previewViewWidth.takeIf { it > 0 } ?: 1080
+        val viewHeight = previewViewHeight.takeIf { it > 0 } ?: 1920
+        val rotated = cameraRelativeRotation() % 180 != 0
+        val targetRatio = if (rotated) {
+            viewHeight.toDouble() / viewWidth
+        } else {
+            viewWidth.toDouble() / viewHeight
+        }
+        val requiredWidth = if (rotated) viewHeight else viewWidth
+        val requiredHeight = if (rotated) viewWidth else viewHeight
+        val targetPixels = 1920L * 1080L
+        val aspectMatched = supported.filter {
+            kotlin.math.abs(it.width.toDouble() / it.height - targetRatio) < 0.1
+        }
+        val candidates = aspectMatched.ifEmpty { supported }
+        val largeEnough = candidates.filter {
+            it.width >= requiredWidth && it.height >= requiredHeight
+        }.ifEmpty { candidates }
+        return largeEnough.minWithOrNull(
+            compareBy<android.util.Size> {
+                kotlin.math.abs(it.width.toDouble() / it.height - targetRatio)
+            }.thenBy {
+                kotlin.math.abs(it.width.toLong() * it.height - targetPixels)
+            }
+        ) ?: android.util.Size(1920, 1080)
+    }
+
+    /** Choose a YUV stream with the preview aspect and a resolution near 1080p. */
+    private fun chooseCaptureSize(targetRatio: Double = 16.0 / 9.0): android.util.Size {
         val supported = characteristics
             ?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             ?.getOutputSizes(ImageFormat.YUV_420_888)
@@ -272,7 +333,7 @@ open class CameraEngine(
         val targetPixels = 1920L * 1080L
         return supported.minWithOrNull(
             compareBy<android.util.Size> {
-                kotlin.math.abs(it.width.toDouble() / it.height - (16.0 / 9.0))
+                kotlin.math.abs(it.width.toDouble() / it.height - targetRatio)
             }.thenBy {
                 kotlin.math.abs(it.width.toLong() * it.height - targetPixels)
             }
@@ -285,10 +346,13 @@ open class CameraEngine(
         val surface = previewSurface ?: return
         if (session != null) return          // already configured for this device
         try {
-            val captureSize = chooseCaptureSize()
-            previewTexture?.setDefaultBufferSize(captureSize.width, captureSize.height)
+            val previewSize = choosePreviewSize()
+            val captureSize = chooseCaptureSize(
+                previewSize.width.toDouble() / previewSize.height
+            )
+            previewTexture?.setDefaultBufferSize(previewSize.width, previewSize.height)
             _ui.update {
-                it.copy(previewSize = Size(captureSize.width, captureSize.height))
+                it.copy(previewSize = Size(previewSize.width, previewSize.height))
             }
             // ImageReader for burst YUV_420_888 output. Created once and kept
             // across sessions: only one reader may own the camera's output.
@@ -351,6 +415,9 @@ open class CameraEngine(
         val availableAeModes = characteristics?.get(
             CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES
         )
+        val availableAfModes = characteristics?.get(
+            CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES
+        )
         val flashAvailable = characteristics?.get(
             CameraCharacteristics.FLASH_INFO_AVAILABLE
         ) == true
@@ -390,13 +457,18 @@ open class CameraEngine(
             else -> availableAeModes.firstOrNull() ?: CaptureRequest.CONTROL_AE_MODE_ON
         }
         builder.set(CaptureRequest.CONTROL_AE_MODE, aeMode)
-        builder.set(
-            CaptureRequest.CONTROL_AF_MODE,
-            when (ui.focusMode) {
-                FocusMode.Auto -> CaptureRequest.CONTROL_AF_MODE_AUTO
-                FocusMode.Locked, FocusMode.Manual -> CaptureRequest.CONTROL_AF_MODE_OFF
-            }
-        )
+        val afMode = when {
+            ui.focusMode != FocusMode.Auto -> CaptureRequest.CONTROL_AF_MODE_OFF
+            availableAfModes == null -> CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+            CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE in availableAfModes ->
+                CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+            CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO in availableAfModes ->
+                CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+            CaptureRequest.CONTROL_AF_MODE_AUTO in availableAfModes ->
+                CaptureRequest.CONTROL_AF_MODE_AUTO
+            else -> availableAfModes.firstOrNull() ?: CaptureRequest.CONTROL_AF_MODE_OFF
+        }
+        builder.set(CaptureRequest.CONTROL_AF_MODE, afMode)
         if (ui.focusMode == FocusMode.Manual) {
             builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, ui.focusDistance)
         }
@@ -432,9 +504,7 @@ open class CameraEngine(
                 else CaptureRequest.FLASH_MODE_TORCH
             )
         }
-        if (Build.VERSION.SDK_INT >= 30) {
-            builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, ui.zoomRatio)
-        }
+        applyZoom(builder, ui.zoomRatio)
     }
 
     // ---- HUD controls -----------------------------------------------------
@@ -543,6 +613,7 @@ open class CameraEngine(
             return
         }
         val count = _ui.value.burstCount
+        val photoRotationDegrees = cameraRelativeRotation()
         _ui.update { it.copy(processingState = ProcessingState.CapturingBurst) }
 
         val latch = CountDownLatch(count)
@@ -622,7 +693,13 @@ open class CameraEngine(
 
                 _ui.update { it.copy(processingState = ProcessingState.AligningAndMerging) }
                 val result = try {
-                    processBurst(images, frameWidth, frameHeight, closeImages)
+                    processBurst(
+                        images,
+                        frameWidth,
+                        frameHeight,
+                        photoRotationDegrees,
+                        closeImages
+                    )
                 } catch (error: Exception) {
                     closeError = error
                     Log.e(TAG, "Burst processing failed: ${error.message}", error)
@@ -687,7 +764,11 @@ open class CameraEngine(
      * written to disk, and the Bitmap is recycled immediately so the review
      * screen only holds a path — never a native buffer or a large Bitmap.
      */
-    private suspend fun exportMergedBitmap(jobId: Int, tag: String): String? {
+    private suspend fun exportMergedBitmap(
+        jobId: Int,
+        tag: String,
+        rotationDegrees: Int
+    ): String? {
         val ctx = appContext ?: return null
         return withContext(Dispatchers.IO) {
             val bmp = NativeBridge.retrieveMergedBitmap(jobId) ?: return@withContext null
@@ -697,6 +778,25 @@ open class CameraEngine(
                 val file = java.io.File(ctx.cacheDir, "magiccam_${tag}_${jobId}.jpg")
                 java.io.FileOutputStream(file).use { out ->
                     bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 92, out)
+                }
+                if (rotationDegrees % 360 != 0) {
+                    runCatching {
+                        val orientation = when ((rotationDegrees % 360 + 360) % 360) {
+                            90 -> android.media.ExifInterface.ORIENTATION_ROTATE_90
+                            180 -> android.media.ExifInterface.ORIENTATION_ROTATE_180
+                            270 -> android.media.ExifInterface.ORIENTATION_ROTATE_270
+                            else -> android.media.ExifInterface.ORIENTATION_NORMAL
+                        }
+                        android.media.ExifInterface(file.absolutePath).apply {
+                            setAttribute(
+                                android.media.ExifInterface.TAG_ORIENTATION,
+                                orientation.toString()
+                            )
+                            saveAttributes()
+                        }
+                    }.onFailure { error ->
+                        Log.w(TAG, "Could not store photo orientation: ${error.message}")
+                    }
                 }
                 file.absolutePath
             } catch (e: Exception) {
@@ -796,6 +896,7 @@ open class CameraEngine(
         images: List<android.media.Image>,
         width: Int,
         height: Int,
+        rotationDegrees: Int,
         releaseImages: () -> Unit
     ): CaptureResult? {
         try {
@@ -834,7 +935,7 @@ open class CameraEngine(
                     return null
                 }
 
-                val mergedPath = exportMergedBitmap(jobId, "merged")
+                val mergedPath = exportMergedBitmap(jobId, "merged", rotationDegrees)
                 if (mergedPath == null) {
                     Log.e(TAG, "Could not export merged image for jobId=$jobId")
                     return null
@@ -857,7 +958,7 @@ open class CameraEngine(
                         srMs = sr.totalMs
                         srBackend = sr.backend
                         srTiles = sr.tilesProcessed
-                        enhancedPath = exportMergedBitmap(jobId, "enhanced")
+                        enhancedPath = exportMergedBitmap(jobId, "enhanced", rotationDegrees)
                         if (enhancedPath != null) {
                             Log.i(TAG, "SR complete: backend=${sr.backend} " +
                                 "tiles=${sr.tilesProcessed} totalMs=${"%.1f".format(srMs)}")
@@ -926,12 +1027,54 @@ open class CameraEngine(
     // ---- helpers ----------------------------------------------------------
     private fun getZoomMin(): Float = zoomRangeOf(characteristics)?.lower ?: 1.0f
 
-    private fun getZoomMax(): Float = zoomRangeOf(characteristics)?.upper ?: 1.0f
+    private fun getZoomMax(): Float = zoomMaxOf(characteristics)
 
-    /** CONTROL_ZOOM_RATIO_RANGE landed in API 30; below that the ratio is fixed. */
+    private fun zoomMaxOf(c: CameraCharacteristics?): Float =
+        zoomRangeOf(c)?.upper
+            ?: c?.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM)?.coerceAtLeast(1f)
+            ?: 1.0f
+
+    /** CONTROL_ZOOM_RATIO_RANGE landed in API 30. */
     private fun zoomRangeOf(c: CameraCharacteristics?): android.util.Range<Float>? =
         if (Build.VERSION.SDK_INT >= 30) c?.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
         else null
+
+    private fun applyZoom(builder: CaptureRequest.Builder, ratio: Float) {
+        if (Build.VERSION.SDK_INT >= 30 && zoomRangeOf(characteristics) != null) {
+            builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, ratio)
+            return
+        }
+        val activeArray = characteristics?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+            ?: return
+        val safeRatio = ratio.coerceAtLeast(1f)
+        val cropWidth = (activeArray.width() / safeRatio).toInt().coerceAtLeast(1)
+        val cropHeight = (activeArray.height() / safeRatio).toInt().coerceAtLeast(1)
+        val left = activeArray.left + (activeArray.width() - cropWidth) / 2
+        val top = activeArray.top + (activeArray.height() - cropHeight) / 2
+        builder.set(
+            CaptureRequest.SCALER_CROP_REGION,
+            android.graphics.Rect(left, top, left + cropWidth, top + cropHeight)
+        )
+    }
+
+    private fun cameraRelativeRotation(): Int {
+        val sensorOrientation = characteristics?.get(
+            CameraCharacteristics.SENSOR_ORIENTATION
+        ) ?: 0
+        val displayDegrees = when (previewDisplayRotation) {
+            android.view.Surface.ROTATION_90 -> 90
+            android.view.Surface.ROTATION_180 -> 180
+            android.view.Surface.ROTATION_270 -> 270
+            else -> 0
+        }
+        val facing = characteristics?.get(CameraCharacteristics.LENS_FACING)
+            ?: CameraCharacteristics.LENS_FACING_BACK
+        return if (facing == CameraCharacteristics.LENS_FACING_FRONT) {
+            (sensorOrientation + displayDegrees) % 360
+        } else {
+            (sensorOrientation - displayDegrees + 360) % 360
+        }
+    }
 
     fun close() {
         cameraHandler.post {
