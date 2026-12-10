@@ -2,6 +2,7 @@ package com.magiccam.native
 
 import android.graphics.Bitmap
 import android.util.Log
+import com.magiccam.camera.BurstCaptureConfig
 
 /**
  * JNI bridge to the C++ post-capture pipeline.
@@ -64,15 +65,22 @@ object NativeBridge {
     fun submitBurst(
         width: Int,
         height: Int,
-        frames: List<BurstFrame>
+        frames: List<BurstFrame>,
+        referenceFrameIndex: Int = 0
     ): Int {
         burstSubmitError = null
         if (!isLoaded()) return rejectBurstSubmit("native bridge is not loaded")
         if (width <= 0 || height <= 0 || (width and 1) != 0 || (height and 1) != 0) {
             return rejectBurstSubmit("YUV 4:2:0 dimensions must be positive and even")
         }
-        if (frames.isEmpty() || frames.size > 16) {
-            return rejectBurstSubmit("burst frame count must be between 1 and 16")
+        if (frames.size < 2 || frames.size > BurstCaptureConfig.MAX_FRAMES) {
+            return rejectBurstSubmit("burst frame count must be between 2 and ${BurstCaptureConfig.MAX_FRAMES}")
+        }
+        if (referenceFrameIndex !in frames.indices) {
+            return rejectBurstSubmit("reference frame index $referenceFrameIndex is outside 0..${frames.lastIndex}")
+        }
+        if (frames.any { frame -> frame.width != width || frame.height != height }) {
+            return rejectBurstSubmit("per-frame dimensions do not match the burst dimensions")
         }
         if (frames.any { frame ->
                 !frame.yBuffer.isDirect || !frame.uBuffer.isDirect || !frame.vBuffer.isDirect ||
@@ -96,6 +104,12 @@ object NativeBridge {
         val uLengths = LongArray(n)
         val vLengths = LongArray(n)
         val timestampsNs = LongArray(n)
+        val exposureTimesNs = LongArray(n)
+        val sensitivitiesIso = IntArray(n)
+        val frameDurationsNs = LongArray(n)
+        val sharpnessScores = DoubleArray(n)
+        val frameWidths = IntArray(n)
+        val frameHeights = IntArray(n)
         frames.forEachIndexed { i, frame ->
             yPtrs[i] = nativeGetBufferAddress(frame.yBuffer)
             uPtrs[i] = nativeGetBufferAddress(frame.uBuffer)
@@ -110,17 +124,32 @@ object NativeBridge {
             uLengths[i] = frame.uBuffer.remaining().toLong()
             vLengths[i] = frame.vBuffer.remaining().toLong()
             timestampsNs[i] = frame.timestampNs
+            exposureTimesNs[i] = frame.exposureTimeNs
+            sensitivitiesIso[i] = frame.sensitivityIso
+            frameDurationsNs[i] = frame.frameDurationNs
+            sharpnessScores[i] = frame.sharpnessScore
+            frameWidths[i] = frame.width
+            frameHeights[i] = frame.height
         }
         if (yPtrs.any { it == 0L } || uPtrs.any { it == 0L } || vPtrs.any { it == 0L }) {
             return rejectBurstSubmit("could not obtain native addresses for burst planes")
         }
+        val nativeCopyStartNs = System.nanoTime()
         val jobId = nativeSubmitBurst(
             nativePtr, width, height, n,
             yPtrs, uPtrs, vPtrs,
             yStrides, yPixelStrides,
             uStrides, uPixelStrides,
             vStrides, vPixelStrides,
-            yLengths, uLengths, vLengths, timestampsNs
+            yLengths, uLengths, vLengths, timestampsNs,
+            exposureTimesNs, sensitivitiesIso, frameDurationsNs,
+            sharpnessScores, frameWidths, frameHeights, referenceFrameIndex
+        )
+        Log.i(
+            SR_TAG,
+            "burst submitted jobId=$jobId frames=$n dimensions=${width}x${height} " +
+                "referenceIndex=$referenceFrameIndex planeBytes=${yLengths.sum() + uLengths.sum() + vLengths.sum()} " +
+                "jniCopyMs=${(System.nanoTime() - nativeCopyStartNs) / 1_000_000.0}"
         )
         if (jobId < 0) {
             burstSubmitError = lastSuperResError() ?: "native pipeline rejected burst frames"
@@ -353,7 +382,9 @@ object NativeBridge {
         uStrides: IntArray, uPixelStrides: IntArray,
         vStrides: IntArray, vPixelStrides: IntArray,
         yLengths: LongArray, uLengths: LongArray, vLengths: LongArray,
-        timestampsNs: LongArray
+        timestampsNs: LongArray, exposureTimesNs: LongArray, sensitivitiesIso: IntArray,
+        frameDurationsNs: LongArray, sharpnessScores: DoubleArray,
+        frameWidths: IntArray, frameHeights: IntArray, referenceFrameIndex: Int
     ): Int
     private external fun nativeAlignAndMerge(ptr: Long, jobId: Int): Array<Any>?
     private external fun nativeBitmapToHandle(ptr: Long, bitmap: Bitmap): Long
@@ -393,7 +424,18 @@ data class BurstFrame(
     val uPixelStride: Int,
     val vStride: Int,
     val vPixelStride: Int,
-    val timestampNs: Long
+    val timestampNs: Long,
+    val width: Int,
+    val height: Int,
+    val exposureTimeNs: Long = 0L,
+    val sensitivityIso: Int = 0,
+    val frameDurationNs: Long = 0L,
+    val sharpnessScore: Double = 0.0,
+    val metadataMatched: Boolean = false,
+    val sensorCropRegion: String = "",
+    val cropRect: String = "",
+    val zoomRatio: Float = 1.0f,
+    val copyDurationNs: Long = 0L
 )
 
 /** Result of the Phase 2 align+merge step. */

@@ -2,15 +2,23 @@ package com.magiccam.camera
 
 import android.content.ContentValues
 import android.content.Context
+import android.graphics.ImageFormat
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult as Camera2CaptureResult
+import android.hardware.camera2.TotalCaptureResult
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.Looper
 import android.provider.MediaStore
 import android.util.Log
+import android.util.Size
 import android.view.Surface
 import androidx.camera.camera2.interop.Camera2CameraControl
+import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.AspectRatio
@@ -24,7 +32,7 @@ import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.core.resolutionselector.ResolutionSelector
-import androidx.camera.core.UseCase
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.core.ZoomState
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.FallbackStrategy
@@ -82,6 +90,8 @@ private const val FLASH_OFF = 0
 private const val FLASH_AUTO = 1
 private const val FLASH_ON = 2
 private const val BURST_FRAME_TIMEOUT_MS = 7_000L
+private const val MAX_CAPTURE_RESULT_CACHE = 64
+private const val ANALYSIS_SIZE_LOG_LIMIT = 24
 
 /**
  * CameraX camera controller and post-capture native pipeline coordinator.
@@ -122,6 +132,18 @@ open class CameraEngine(appContext: Context?) {
     private var flashMode = FLASH_OFF
     private var nightModeEnabled = false
     @Volatile private var activeBurst: BurstCollector? = null
+    private val burstRingLock = Any()
+    private val analysisRingSlots = mutableListOf<AnalysisFrameSlot>()
+    private var analysisRingWidth = 0
+    private var analysisRingHeight = 0
+    private var analysisRingPlaneCapacities = IntArray(0)
+    private var analysisRingMemoryBytes = 0L
+    private var analysisRingWriteIndex = 0
+    private var lastAnalysisSampleNs = 0L
+    private var lastLoggedAnalysisSize = ""
+    private var lastRingFullLogNs = 0L
+    private val captureResultLock = Any()
+    private val captureResultsByTimestamp = linkedMapOf<Long, SensorFrameMetadata>()
 
     /** Publish a permission, provider, or capture error to the viewfinder. */
     fun reportError(message: String) {
@@ -272,6 +294,7 @@ open class CameraEngine(appContext: Context?) {
         bindCamera()
     }
 
+    @OptIn(ExperimentalCamera2Interop::class)
     private fun bindCamera() {
         val provider = cameraProvider ?: return
         val view = previewView ?: return
@@ -281,6 +304,7 @@ open class CameraEngine(appContext: Context?) {
             boundMode == _ui.value.captureMode
         ) return
 
+        cancelActiveBurst("camera use cases are rebinding")
         unbindUseCases()
         val selector = selectorFor(selectedLensFacing)
         try {
@@ -303,11 +327,6 @@ open class CameraEngine(appContext: Context?) {
                 .build()
                 .also { it.setSurfaceProvider(view.surfaceProvider) }
 
-            val useCases = mutableListOf<UseCase>(preview)
-            var newImageCapture: ImageCapture? = null
-            var newImageAnalysis: ImageAnalysis? = null
-            var newVideoCapture: VideoCapture<Recorder>? = null
-
             if (_ui.value.captureMode == CaptureMode.Photo) {
                 val stillCapture = ImageCapture.Builder()
                     .setResolutionSelector(selectorResolution)
@@ -315,16 +334,14 @@ open class CameraEngine(appContext: Context?) {
                     .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
                     .setFlashMode(cameraXFlashMode(flashMode))
                     .build()
-                newImageCapture = stillCapture
-                useCases += stillCapture
-
-                val analysis = ImageAnalysis.Builder()
-                    .setResolutionSelector(selectorResolution)
-                    .setTargetRotation(targetRotation)
-                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                    .build()
-                newImageAnalysis = analysis
-                useCases += analysis
+                bindPhotoUseCases(
+                    provider = provider,
+                    owner = owner,
+                    selector = selector,
+                    preview = preview,
+                    stillCapture = stillCapture,
+                    aspectStrategy = aspectStrategy
+                )
             } else {
                 val recorder = Recorder.Builder()
                     .setQualitySelector(
@@ -338,30 +355,8 @@ open class CameraEngine(appContext: Context?) {
                 val videoUseCase = VideoCapture.withOutput(recorder).also {
                     it.targetRotation = targetRotation
                 }
-                newVideoCapture = videoUseCase
-                useCases += videoUseCase
-            }
-
-            try {
-                val camera = provider.bindToLifecycle(owner, selector, *useCases.toTypedArray())
-                completeBinding(camera, preview, newImageCapture, newImageAnalysis, newVideoCapture)
-            } catch (primaryError: Exception) {
-                if (_ui.value.captureMode != CaptureMode.Photo || newImageAnalysis == null) {
-                    throw primaryError
-                }
-                // Some legacy cameras cannot stream Preview + ImageCapture + Analysis
-                // simultaneously. Keep normal photos available and degrade burst
-                // processing gracefully on those devices.
-                Log.w(TAG, "ImageAnalysis stream combination rejected; retrying without it", primaryError)
-                runCatching { provider.unbindAll() }
-                newImageAnalysis.clearAnalyzer()
-                val camera = provider.bindToLifecycle(
-                    owner,
-                    selector,
-                    preview,
-                    newImageCapture ?: throw primaryError
-                )
-                completeBinding(camera, preview, newImageCapture, null, null)
+                val camera = provider.bindToLifecycle(owner, selector, preview, videoUseCase)
+                completeBinding(camera, preview, null, null, videoUseCase)
             }
         } catch (error: SecurityException) {
             Log.e(TAG, "Camera permission denied while binding", error)
@@ -373,6 +368,101 @@ open class CameraEngine(appContext: Context?) {
                     lastError = "Camera unavailable: ${error.message ?: "unable to bind use cases"}")
             }
         }
+    }
+
+    @OptIn(ExperimentalCamera2Interop::class)
+    private fun bindPhotoUseCases(
+        provider: ProcessCameraProvider,
+        owner: LifecycleOwner,
+        selector: CameraSelector,
+        preview: Preview,
+        stillCapture: ImageCapture,
+        aspectStrategy: AspectRatioStrategy
+    ) {
+        val candidates = listOf(Size(1920, 1440), Size(1280, 960), Size(640, 480))
+        Log.i(
+            SR_TAG,
+            "ImageAnalysis resolution ladder=${candidates.joinToString { "${it.width}x${it.height}" }} " +
+                "first-stage cap=1920x1440 until device stability is measured; Preview and ImageCapture selectors unchanged"
+        )
+        var lastAnalysisError: Exception? = null
+        for (target in candidates) {
+            val analysisBuilder = ImageAnalysis.Builder()
+                .setResolutionSelector(
+                    ResolutionSelector.Builder()
+                        .setAspectRatioStrategy(aspectStrategy)
+                        .setResolutionStrategy(
+                            ResolutionStrategy(
+                                target,
+                                ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
+                            )
+                        )
+                        .build()
+                )
+                .setTargetRotation(targetRotation)
+                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+            attachCaptureResultLogger(analysisBuilder)
+            val analysis = analysisBuilder.build()
+            try {
+                val camera = provider.bindToLifecycle(owner, selector, preview, stillCapture, analysis)
+                completeBinding(camera, preview, stillCapture, analysis, null)
+                Log.i(SR_TAG, "ImageAnalysis bind succeeded requested=${target.width}x${target.height}")
+                return
+            } catch (error: SecurityException) {
+                runCatching { provider.unbindAll() }
+                analysis.clearAnalyzer()
+                throw error
+            } catch (error: Exception) {
+                lastAnalysisError = error
+                Log.w(
+                    SR_TAG,
+                    "ImageAnalysis combination rejected requested=${target.width}x${target.height}; " +
+                        "retrying a smaller YUV stream reason=${error.message ?: error.javaClass.simpleName}"
+                )
+                runCatching { provider.unbindAll() }
+                analysis.clearAnalyzer()
+            }
+        }
+
+        val camera = provider.bindToLifecycle(owner, selector, preview, stillCapture)
+        completeBinding(camera, preview, stillCapture, null, null)
+        Log.e(
+            SR_TAG,
+            "burst skipped: Preview+ImageCapture+ImageAnalysis did not bind at 1920x1440, " +
+                "1280x960, or 640x480; still capture remains available reason=" +
+                (lastAnalysisError?.message ?: "unknown stream-combination error")
+        )
+    }
+
+    @OptIn(ExperimentalCamera2Interop::class)
+    private fun attachCaptureResultLogger(builder: ImageAnalysis.Builder) {
+        Camera2Interop.Extender(builder).setSessionCaptureCallback(
+            object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureCompleted(
+                    session: CameraCaptureSession,
+                    request: CaptureRequest,
+                    result: TotalCaptureResult
+                ) {
+                    val timestampNs = result.get(Camera2CaptureResult.SENSOR_TIMESTAMP) ?: return
+                    val metadata = SensorFrameMetadata(
+                        timestampNs = timestampNs,
+                        exposureTimeNs = result.get(Camera2CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L,
+                        iso = result.get(Camera2CaptureResult.SENSOR_SENSITIVITY) ?: 0,
+                        frameDurationNs = result.get(Camera2CaptureResult.SENSOR_FRAME_DURATION) ?: 0L,
+                        sensorCropRegion = result.get(Camera2CaptureResult.SCALER_CROP_REGION)?.toShortString().orEmpty()
+                    )
+                    synchronized(captureResultLock) {
+                        captureResultsByTimestamp[timestampNs] = metadata
+                        while (captureResultsByTimestamp.size > MAX_CAPTURE_RESULT_CACHE) {
+                            val oldest = captureResultsByTimestamp.entries.iterator()
+                            if (!oldest.hasNext()) break
+                            oldest.next()
+                            oldest.remove()
+                        }
+                    }
+                }
+            }
+        )
     }
 
     private fun completeBinding(
@@ -420,6 +510,7 @@ open class CameraEngine(appContext: Context?) {
                 lastError = null
             )
         }
+        logCameraStreamDiagnostics(camera, preview, newImageCapture, newImageAnalysis)
         applyCameraSettings()
         applyFlashMode()
         applyExposureCompensation()
@@ -430,11 +521,72 @@ open class CameraEngine(appContext: Context?) {
         }
     }
 
+    @OptIn(ExperimentalCamera2Interop::class)
+    private fun logCameraStreamDiagnostics(
+        camera: Camera,
+        preview: Preview,
+        capture: ImageCapture?,
+        analysis: ImageAnalysis?
+    ) {
+        val previewSize = preview.resolutionInfo?.resolution?.let { "${it.width}x${it.height}" } ?: "unknown"
+        val captureSize = capture?.resolutionInfo?.resolution
+            ?.let { "${it.width}x${it.height}" } ?: "unbound"
+        val analysisSize = analysis?.resolutionInfo?.resolution
+            ?.let { "${it.width}x${it.height}" } ?: "unbound"
+        Log.i(
+            SR_TAG,
+            "bound streams cameraId=${_ui.value.selectedCameraId} " +
+                "preview=$previewSize imageCapture=$captureSize imageAnalysis=$analysisSize " +
+                "tripleUseCaseBound=${analysis != null}; advertised YUV maxima do not guarantee a stream combination"
+        )
+
+        try {
+            val camera2Info = Camera2CameraInfo.from(camera.cameraInfo)
+            val map = camera2Info.getCameraCharacteristic(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            val hardwareLevel = camera2Info.getCameraCharacteristic(
+                CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL
+            )
+            val capabilities = camera2Info.getCameraCharacteristic(
+                CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES
+            ) ?: intArrayOf()
+            val yuvSizes = map?.getOutputSizes(ImageFormat.YUV_420_888)?.toList().orEmpty()
+            val rawSizes = map?.getOutputSizes(ImageFormat.RAW_SENSOR)?.toList().orEmpty()
+            val maximumYuv = yuvSizes.maxByOrNull { it.width.toLong() * it.height }
+            val rawCapability = capabilities.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW)
+            val yuvList = yuvSizes
+                .sortedByDescending { it.width.toLong() * it.height }
+                .take(ANALYSIS_SIZE_LOG_LIMIT)
+                .joinToString(separator = ",") { "${it.width}x${it.height}" }
+            Log.i(
+                SR_TAG,
+                "camera characteristics camera2Id=${camera2Info.cameraId} " +
+                    "hardwareLevel=${hardwareLevelName(hardwareLevel)}($hardwareLevel) " +
+                    "rawSensor=${rawCapability && rawSizes.isNotEmpty()} rawCapability=$rawCapability " +
+                    "rawSizes=${rawSizes.take(8).joinToString { "${it.width}x${it.height}" }} " +
+                    "yuvCount=${yuvSizes.size} advertisedMaxYuv=${maximumYuv?.let { "${it.width}x${it.height}" } ?: "none"} " +
+                    "yuvSizesLargestFirst=[$yuvList]"
+            )
+        } catch (error: Exception) {
+            Log.e(SR_TAG, "camera characteristics query failed: ${error.message ?: error.javaClass.simpleName}", error)
+        }
+    }
+
+    private fun hardwareLevelName(level: Int?): String = when (level) {
+        CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY -> "LEGACY"
+        CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED -> "LIMITED"
+        CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_FULL -> "FULL"
+        CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_3 -> "LEVEL_3"
+        CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_EXTERNAL -> "EXTERNAL"
+        null -> "UNKNOWN"
+        else -> "OTHER"
+    }
+
     private fun selectorFor(lensFacing: Int): CameraSelector = CameraSelector.Builder()
         .requireLensFacing(lensFacing)
         .build()
 
     private fun unbindUseCases() {
+        cancelActiveBurst("camera use cases unbound")
         imageAnalysis?.clearAnalyzer()
         val oldCamera = boundCamera
         zoomObserver?.let { observer ->
@@ -451,6 +603,8 @@ open class CameraEngine(appContext: Context?) {
         imageAnalysis = null
         videoCapture = null
         boundMode = null
+        synchronized(captureResultLock) { captureResultsByTimestamp.clear() }
+        synchronized(burstRingLock) { resetAnalysisRingLocked() }
         _ui.update { it.copy(cameraReady = false, hasFlashUnit = false) }
     }
 
@@ -492,6 +646,13 @@ open class CameraEngine(appContext: Context?) {
         val zoom = camera.cameraInfo.zoomState.value ?: return
         val target = ratio.coerceIn(zoom.minZoomRatio, zoom.maxZoomRatio)
         runCatching { camera.cameraControl.setZoomRatio(target) }
+            .onSuccess {
+                Log.i(
+                    SR_TAG,
+                    "zoom request target=$target current=${_ui.value.zoomRatio}; " +
+                        "analysis crop/sample and sensor crop are logged separately; still-crop equality is not assumed"
+                )
+            }
             .onFailure { error ->
                 Log.e(TAG, "Zoom request rejected", error)
                 reportError("Could not change zoom: ${error.message ?: "unsupported ratio"}")
@@ -672,14 +833,16 @@ open class CameraEngine(appContext: Context?) {
             return
         }
         val aiEnhancementRequested = _ui.value.aiEnhanceEnabled
-
-        val frameCollector = imageAnalysis?.let {
-            BurstCollector(
-                expectedFrames = _ui.value.burstCount,
+        val mergeMode = BurstCaptureConfig.mergeMode
+        val frameCollector = if (imageAnalysis != null && mergeMode != MergeMode.OFF) {
+            createBurstCollector(
+                mergeMode = mergeMode,
                 mirrorHorizontally = selectedLensFacing == CameraSelector.LENS_FACING_FRONT
             )
+        } else {
+            if (mergeMode == MergeMode.OFF) Log.i(SR_TAG, "burst skipped: MergeMode.OFF")
+            null
         }
-        activeBurst = frameCollector
         _ui.update { it.copy(processingState = ProcessingState.CapturingBurst, lastError = null) }
 
         scope.launch(Dispatchers.IO) {
@@ -692,10 +855,7 @@ open class CameraEngine(appContext: Context?) {
                         withTimeoutOrNull(BURST_FRAME_TIMEOUT_MS) {
                             collector.completed.await()
                         }.also { batch ->
-                            if (batch == null) {
-                                if (activeBurst === collector) activeBurst = null
-                                synchronized(collector) { collector.frames.clear() }
-                            }
+                            if (batch == null) releaseBurstCollector(collector)
                         }
                     }
                 }
@@ -718,7 +878,8 @@ open class CameraEngine(appContext: Context?) {
                 Log.i(
                     SR_TAG,
                     "capture pipeline source=ImageCapture dimensions=${captureDimensions?.first}x${captureDimensions?.second} " +
-                        "path=${File(sourcePath).name}"
+                        "zoomRatio=${_ui.value.zoomRatio} analysisCropComparison=see burst frame cropRect/sensorCrop logs " +
+                        "stillCropEquality=not-assumed path=${File(sourcePath).name}"
                 )
 
                 // Run SR directly from the full-resolution ImageCapture file
@@ -748,7 +909,7 @@ open class CameraEngine(appContext: Context?) {
 
                 // The low-resolution Analysis stream is diagnostic/optional
                 // merge input only. It never becomes the SR input or fallback.
-                val batch = try {
+                val rawBatch = try {
                     frameDeferred?.await()
                 } catch (error: CancellationException) {
                     throw error
@@ -756,12 +917,9 @@ open class CameraEngine(appContext: Context?) {
                     Log.e(SR_TAG, "ImageAnalysis batch unavailable; retaining ImageCapture result", error)
                     null
                 }
-                if (batch == null) {
-                    if (activeBurst === frameCollector) activeBurst = null
-                    frameCollector?.let { collector ->
-                        synchronized(collector) { collector.frames.clear() }
-                    }
-                }
+                if (rawBatch == null) frameCollector?.let(::releaseBurstCollector)
+                val selection = rawBatch?.let(::selectBurstFrames)
+                val batch = selection?.batch
                 val mergeAttempt = if (batch != null) {
                     val mergeStartNs = System.nanoTime()
                     try {
@@ -778,7 +936,12 @@ open class CameraEngine(appContext: Context?) {
                         )
                     }
                 } else {
-                    val reason = "ImageAnalysis burst frames were unavailable"
+                    val reason = selection?.skippedReason ?: when {
+                        mergeMode == MergeMode.OFF -> "burst skipped: MergeMode.OFF"
+                        imageAnalysis == null -> "burst skipped: ImageAnalysis stream could not be bound"
+                        frameCollector == null -> "burst skipped: no burst collector was available"
+                        else -> "burst skipped: ImageAnalysis frames did not arrive before timeout"
+                    }
                     Log.w(
                         SR_TAG,
                         "merge skipped; SR on capture image source=ImageCapture " +
@@ -848,10 +1011,7 @@ open class CameraEngine(appContext: Context?) {
                 onResult(emptyCaptureResult())
                 callbackSent = true
             } finally {
-                if (activeBurst === frameCollector) activeBurst = null
-                frameCollector?.let { collector ->
-                    synchronized(collector) { collector.frames.clear() }
-                }
+                releaseBurstCollector(frameCollector)
                 if (!callbackSent) onResult(emptyCaptureResult())
             }
         }
@@ -1132,72 +1292,335 @@ open class CameraEngine(appContext: Context?) {
         evCompensation = _ui.value.evCompensation
     )
 
+    private data class SensorFrameMetadata(
+        val timestampNs: Long,
+        val exposureTimeNs: Long,
+        val iso: Int,
+        val frameDurationNs: Long,
+        val sensorCropRegion: String
+    )
+
+    private class AnalysisFrameSlot(
+        val yBuffer: ByteBuffer,
+        val uBuffer: ByteBuffer,
+        val vBuffer: ByteBuffer
+    ) {
+        var valid = false
+        var reserved = false
+        var arrivalElapsedNs = 0L
+        var timestampNs = 0L
+        var width = 0
+        var height = 0
+        var rotationDegrees = 0
+        var yStride = 0
+        var yPixelStride = 1
+        var uStride = 0
+        var uPixelStride = 1
+        var vStride = 0
+        var vPixelStride = 1
+        var exposureTimeNs = 0L
+        var iso = 0
+        var frameDurationNs = 0L
+        var metadataMatched = false
+        var sensorCropRegion = ""
+        var cropRect = ""
+        var zoomRatio = 1.0f
+        var sharpnessScore = 0.0
+        var copyDurationNs = 0L
+
+        fun asBurstFrame(): BurstFrame = BurstFrame(
+            yBuffer = yBuffer,
+            uBuffer = uBuffer,
+            vBuffer = vBuffer,
+            yStride = yStride,
+            yPixelStride = yPixelStride,
+            uStride = uStride,
+            uPixelStride = uPixelStride,
+            vStride = vStride,
+            vPixelStride = vPixelStride,
+            timestampNs = timestampNs,
+            width = width,
+            height = height,
+            exposureTimeNs = exposureTimeNs,
+            sensitivityIso = iso,
+            frameDurationNs = frameDurationNs,
+            sharpnessScore = sharpnessScore,
+            metadataMatched = metadataMatched,
+            sensorCropRegion = sensorCropRegion,
+            cropRect = cropRect,
+            zoomRatio = zoomRatio,
+            copyDurationNs = copyDurationNs
+        )
+    }
+
     private data class BurstBatch(
-        val frames: MutableList<BurstFrame>,
+        val frames: List<BurstFrame>,
         val width: Int,
         val height: Int,
         val rotationDegrees: Int,
-        val mirrorHorizontally: Boolean
+        val mirrorHorizontally: Boolean,
+        val referenceFrameIndex: Int,
+        val requestedMode: MergeMode
     )
 
     private class BurstCollector(
-        val expectedFrames: Int,
-        val mirrorHorizontally: Boolean
+        val requestedFrames: Int,
+        var expectedFrames: Int,
+        val mirrorHorizontally: Boolean,
+        val mergeMode: MergeMode
     ) {
-        val frames = mutableListOf<BurstFrame>()
+        val slots = mutableListOf<AnalysisFrameSlot>()
         var width = 0
         var height = 0
         var rotationDegrees = 0
         val completed = CompletableDeferred<BurstBatch>()
     }
 
+    private data class BurstSelectionAttempt(
+        val batch: BurstBatch? = null,
+        val skippedReason: String? = null
+    )
+
+    private fun createBurstCollector(
+        mergeMode: MergeMode,
+        mirrorHorizontally: Boolean
+    ): BurstCollector? = synchronized(burstRingLock) {
+        if (mergeMode == MergeMode.OFF) return@synchronized null
+        if (activeBurst != null) {
+            Log.w(SR_TAG, "burst skipped: another ImageAnalysis capture is still active")
+            return@synchronized null
+        }
+        val recentReference = analysisRingSlots
+            .asSequence()
+            .filter { it.valid }
+            .maxByOrNull { it.arrivalElapsedNs }
+        val iso = recentReference?.iso?.takeIf { it > 0 }
+        val exposureNs = recentReference?.exposureTimeNs?.takeIf { it > 0L }
+        val expectedFrames = adaptiveBurstFrameCount(
+            configuredCount = _ui.value.burstCount,
+            iso = iso,
+            exposureTimeNs = exposureNs,
+            zoomRatio = _ui.value.zoomRatio,
+            availableSlots = analysisRingSlots.size
+        )
+        if (expectedFrames < 2) {
+            Log.w(
+                SR_TAG,
+                "burst skipped: memory-bounded ring has fewer than two slots " +
+                    "poolSlots=${analysisRingSlots.size} frameBytes=$analysisRingMemoryBytes"
+            )
+            return@synchronized null
+        }
+
+        val collector = BurstCollector(
+            requestedFrames = expectedFrames,
+            expectedFrames = expectedFrames,
+            mirrorHorizontally = mirrorHorizontally,
+            mergeMode = mergeMode
+        )
+        val nowNs = System.nanoTime()
+        val recentSlots = analysisRingSlots
+            .filter { slot ->
+                slot.valid && !slot.reserved && nowNs - slot.arrivalElapsedNs <=
+                    TimeUnit.MILLISECONDS.toNanos(BurstCaptureConfig.RECENT_FRAME_WINDOW_MS) &&
+                    (recentReference == null ||
+                        (slot.width == recentReference.width && slot.height == recentReference.height &&
+                            slot.rotationDegrees == recentReference.rotationDegrees))
+            }
+            .sortedByDescending { it.arrivalElapsedNs }
+        val preCaptureLimit = minOf(expectedFrames / 2, (analysisRingSlots.size - 1).coerceAtLeast(0))
+        val preCaptureSlots = recentSlots.take(preCaptureLimit).sortedBy { it.arrivalElapsedNs }
+        preCaptureSlots.forEach { slot ->
+            slot.reserved = true
+            collector.slots += slot
+        }
+        preCaptureSlots.firstOrNull()?.let { first ->
+            collector.width = first.width
+            collector.height = first.height
+            collector.rotationDegrees = first.rotationDegrees
+        }
+        activeBurst = collector
+        Log.i(
+            SR_TAG,
+            "burst plan mode=$mergeMode effectiveMode=${if (mergeMode == MergeMode.SIMPLE) "SIMPLE" else "SIMPLE-baseline"} " +
+                "requestedFrames=$expectedFrames preCaptureFrames=${preCaptureSlots.size} " +
+                "poolSlots=${analysisRingSlots.size} poolBytes=$analysisRingMemoryBytes " +
+                "iso=${iso ?: "unavailable"} exposureNs=${exposureNs ?: "unavailable"} " +
+                "zoom=${_ui.value.zoomRatio}; post-shutter frames will fill remaining slots"
+        )
+        collector
+    }
+
+    private fun selectBurstFrames(batch: BurstBatch): BurstSelectionAttempt {
+        val selection = selectSharpFrames(batch.frames.map { it.sharpnessScore })
+        if (selection.referenceIndex < 0) {
+            val reason = "burst skipped: no frame had a measurable Y-plane sharpness score"
+            batch.frames.forEachIndexed { index, frame ->
+                Log.w(
+                    SR_TAG,
+                    "frame selection index=$index selected=false reason=no measurable Y sharpness " +
+                        "score=${frame.sharpnessScore} timestampNs=${frame.timestampNs}"
+                )
+            }
+            return BurstSelectionAttempt(skippedReason = reason)
+        }
+        val selectedSet = selection.selectedIndices.toSet()
+        batch.frames.forEachIndexed { index, frame ->
+            val status = when {
+                index == selection.referenceIndex -> "reference"
+                index in selectedSet -> "selected"
+                else -> "rejected"
+            }
+            val reason = selection.rejectionReasons[index]
+                ?: if (index == selection.referenceIndex) "highest Y sharpness" else "at least 60% of best"
+            Log.i(
+                SR_TAG,
+                "frame selection index=$index result=$status reason=$reason " +
+                    "sharpness=${"%.3f".format(frame.sharpnessScore)} " +
+                    "dimensions=${frame.width}x${frame.height} timestampNs=${frame.timestampNs} " +
+                    "exposureNs=${frame.exposureTimeNs} iso=${frame.sensitivityIso} " +
+                    "frameDurationNs=${frame.frameDurationNs} metadataMatched=${frame.metadataMatched} " +
+                    "ringCopyMs=${frame.copyDurationNs / 1_000_000.0} " +
+                    "strides=Y:${frame.yStride}/${frame.yPixelStride},U:${frame.uStride}/${frame.uPixelStride}," +
+                    "V:${frame.vStride}/${frame.vPixelStride} cropRect=${frame.cropRect} " +
+                    "sensorCrop=${frame.sensorCropRegion.ifBlank { "unknown" }} zoom=${frame.zoomRatio}"
+            )
+        }
+        if (selection.selectedIndices.size < 2) {
+            val reason = "burst skipped: only ${selection.selectedIndices.size} frame(s) met the 60% sharpness threshold; need at least 2"
+            Log.w(SR_TAG, reason)
+            return BurstSelectionAttempt(skippedReason = reason)
+        }
+        val selectedFrames = selection.selectedIndices.map(batch.frames::get)
+        Log.i(
+            SR_TAG,
+            "frame selection complete input=${batch.frames.size} selected=${selectedFrames.size} " +
+                "referenceInputIndex=${selection.referenceIndex} nativeReferenceIndex=0 " +
+                "minSharpnessRatio=${BurstCaptureConfig.MIN_SHARPNESS_RATIO}"
+        )
+        return BurstSelectionAttempt(
+            batch = batch.copy(frames = selectedFrames, referenceFrameIndex = 0)
+        )
+    }
+
     private fun onImageProxy(proxy: ImageProxy) {
         try {
-            val collector = activeBurst ?: return
-            synchronized(collector) {
-                if (activeBurst !== collector || collector.completed.isCompleted ||
-                    collector.frames.size >= collector.expectedFrames
-                ) return
+            if (BurstCaptureConfig.mergeMode == MergeMode.OFF) return
+            val nowNs = System.nanoTime()
+            val planes = proxy.planes
+            if (proxy.format != ImageFormat.YUV_420_888 || planes.size != 3 ||
+                proxy.width <= 0 || proxy.height <= 0 || (proxy.width and 1) != 0 ||
+                (proxy.height and 1) != 0
+            ) {
+                Log.w(
+                    SR_TAG,
+                    "burst skipped: invalid ImageAnalysis YUV frame format=${proxy.format} " +
+                        "planes=${planes.size} dimensions=${proxy.width}x${proxy.height}"
+                )
+                return
             }
-            val frame = copyBurstFrame(proxy)
-            synchronized(collector) {
-                if (activeBurst !== collector || collector.completed.isCompleted ||
-                    collector.frames.size >= collector.expectedFrames
-                ) return
-                if (collector.frames.isEmpty()) {
-                    collector.width = proxy.width
-                    collector.height = proxy.height
-                    collector.rotationDegrees = proxy.imageInfo.rotationDegrees
+            synchronized(burstRingLock) {
+                if (nowNs - lastAnalysisSampleNs < TimeUnit.MILLISECONDS.toNanos(BurstCaptureConfig.SAMPLE_INTERVAL_MS)) {
+                    return
                 }
-                if (collector.width != proxy.width || collector.height != proxy.height) return
-                collector.frames += frame
-                if (collector.frames.size == collector.expectedFrames) {
-                    collector.completed.complete(
-                        BurstBatch(
-                            frames = collector.frames.toMutableList(),
-                            width = collector.width,
-                            height = collector.height,
-                            rotationDegrees = collector.rotationDegrees,
-                            mirrorHorizontally = collector.mirrorHorizontally
-                        )
+                if (!ensureAnalysisRingLocked(proxy, planes)) return
+                val slot = nextWritableRingSlotLocked()
+                if (slot == null) {
+                    if (nowNs - lastRingFullLogNs >= TimeUnit.SECONDS.toNanos(1)) {
+                        lastRingFullLogNs = nowNs
+                        Log.w(SR_TAG, "burst ring full: all ${analysisRingSlots.size} slots are reserved for the active capture")
+                    }
+                    return
+                }
+                val planeCopyStartNs = System.nanoTime()
+                val ySource = planes[0].buffer.duplicate()
+                val uSource = planes[1].buffer.duplicate()
+                val vSource = planes[2].buffer.duplicate()
+                if (!copyPlaneToSlot(ySource, slot.yBuffer) ||
+                    !copyPlaneToSlot(uSource, slot.uBuffer) ||
+                    !copyPlaneToSlot(vSource, slot.vBuffer)
+                ) {
+                    Log.w(SR_TAG, "burst skipped: YUV plane exceeded preallocated ring slot; current frame not retained")
+                    return
+                }
+
+                slot.copyDurationNs = System.nanoTime() - planeCopyStartNs
+                val sensorMetadata = synchronized(captureResultLock) {
+                    captureResultsByTimestamp.remove(proxy.imageInfo.timestamp)
+                }
+                slot.valid = true
+                slot.arrivalElapsedNs = nowNs
+                slot.timestampNs = proxy.imageInfo.timestamp
+                slot.width = proxy.width
+                slot.height = proxy.height
+                slot.rotationDegrees = proxy.imageInfo.rotationDegrees
+                slot.yStride = planes[0].rowStride
+                slot.yPixelStride = planes[0].pixelStride
+                slot.uStride = planes[1].rowStride
+                slot.uPixelStride = planes[1].pixelStride
+                slot.vStride = planes[2].rowStride
+                slot.vPixelStride = planes[2].pixelStride
+                slot.exposureTimeNs = sensorMetadata?.exposureTimeNs ?: 0L
+                slot.iso = sensorMetadata?.iso ?: 0
+                slot.frameDurationNs = sensorMetadata?.frameDurationNs ?: 0L
+                slot.metadataMatched = sensorMetadata != null
+                slot.sensorCropRegion = sensorMetadata?.sensorCropRegion.orEmpty()
+                slot.cropRect = proxy.cropRect.toShortString()
+                slot.zoomRatio = _ui.value.zoomRatio
+                slot.sharpnessScore = varianceOfLaplacianY(
+                    slot.yBuffer,
+                    slot.width,
+                    slot.height,
+                    slot.yStride,
+                    slot.yPixelStride
+                )
+                slot.reserved = false
+                lastAnalysisSampleNs = nowNs
+
+                val sizeKey = "${proxy.width}x${proxy.height}"
+                if (lastLoggedAnalysisSize != sizeKey) {
+                    lastLoggedAnalysisSize = sizeKey
+                    Log.i(
+                        SR_TAG,
+                        "ImageAnalysis ring active size=$sizeKey slots=${analysisRingSlots.size} " +
+                            "poolBytes=$analysisRingMemoryBytes perFrameYuvBytes=${analysisRingPlaneCapacities.sum()} " +
+                            "yStride=${planes[0].rowStride}/${planes[0].pixelStride} " +
+                            "uStride=${planes[1].rowStride}/${planes[1].pixelStride} " +
+                            "vStride=${planes[2].rowStride}/${planes[2].pixelStride}"
                     )
-                    // The batch owns its list now; do not keep another set of
-                    // direct YUV buffers alive in the collector during SR.
-                    collector.frames.clear()
                 }
+
+                val collector = activeBurst ?: return
+                if (collector.completed.isCompleted) return
+                if (collector.width == 0) {
+                    collector.width = slot.width
+                    collector.height = slot.height
+                    collector.rotationDegrees = slot.rotationDegrees
+                }
+                if (collector.width != slot.width || collector.height != slot.height ||
+                    collector.rotationDegrees != slot.rotationDegrees
+                ) {
+                    Log.w(SR_TAG, "burst frame rejected: dimensions/rotation changed within capture")
+                    return
+                }
+                slot.reserved = true
+                collector.slots += slot
+                Log.i(
+                    SR_TAG,
+                    "burst frame collected index=${collector.slots.lastIndex} timestampNs=${slot.timestampNs} " +
+                        "dimensions=${slot.width}x${slot.height} iso=${slot.iso} exposureNs=${slot.exposureTimeNs} " +
+                        "frameDurationNs=${slot.frameDurationNs} metadataMatched=${slot.metadataMatched} " +
+                        "copyMs=${slot.copyDurationNs / 1_000_000.0} " +
+                        "sharpness=${"%.3f".format(slot.sharpnessScore)} cropRect=${slot.cropRect} " +
+                        "sensorCrop=${slot.sensorCropRegion.ifBlank { "unknown" }} zoom=${slot.zoomRatio}"
+                )
+                if (collector.slots.size >= collector.expectedFrames) completeBurstCollectorLocked(collector)
             }
         } catch (error: Throwable) {
-            val collector = activeBurst
-            if (collector != null) {
-                synchronized(collector) {
-                    collector.frames.clear()
-                    if (activeBurst === collector) activeBurst = null
-                    collector.completed.completeExceptionally(error)
-                }
-            }
+            failActiveBurst(error)
             Log.e(
                 SR_TAG,
-                "Could not copy CameraX ImageAnalysis frame; retaining the CameraX still: " +
+                "Could not retain CameraX ImageAnalysis frame; capture still remains the fallback: " +
                     (error.message ?: error.javaClass.simpleName),
                 error
             )
@@ -1206,32 +1629,160 @@ open class CameraEngine(appContext: Context?) {
         }
     }
 
-    private fun copyBurstFrame(proxy: ImageProxy): BurstFrame {
-        val planes = proxy.planes
-        require(planes.size == 3) { "ImageAnalysis did not provide YUV_420_888" }
-        val y = copyToDirectBuffer(planes[0].buffer)
-        val u = copyToDirectBuffer(planes[1].buffer)
-        val v = copyToDirectBuffer(planes[2].buffer)
-        return BurstFrame(
-            yBuffer = y,
-            uBuffer = u,
-            vBuffer = v,
-            yStride = planes[0].rowStride,
-            yPixelStride = planes[0].pixelStride,
-            uStride = planes[1].rowStride,
-            uPixelStride = planes[1].pixelStride,
-            vStride = planes[2].rowStride,
-            vPixelStride = planes[2].pixelStride,
-            timestampNs = proxy.imageInfo.timestamp
+    private fun ensureAnalysisRingLocked(proxy: ImageProxy, planes: Array<ImageProxy.PlaneProxy>): Boolean {
+        val sources = planes.map { it.buffer.duplicate() }
+        val capacities = IntArray(3) { sources[it].remaining() }
+        if (capacities.any { it <= 0 }) {
+            Log.w(SR_TAG, "burst skipped: ImageAnalysis supplied an empty YUV plane")
+            return false
+        }
+        val hasActiveReservations = analysisRingSlots.any { it.reserved }
+        val geometryChanged = analysisRingWidth != 0 &&
+            (analysisRingWidth != proxy.width || analysisRingHeight != proxy.height)
+        val planeGrew = analysisRingPlaneCapacities.size == 3 &&
+            capacities.indices.any { capacities[it] > analysisRingPlaneCapacities[it] }
+        if (analysisRingSlots.isNotEmpty() && (geometryChanged || planeGrew)) {
+            if (hasActiveReservations) {
+                Log.w(SR_TAG, "burst skipped: ImageAnalysis geometry/stride changed while ring slots were reserved")
+                return false
+            }
+            resetAnalysisRingLocked()
+        }
+        if (analysisRingSlots.isNotEmpty()) return true
+
+        val bytesPerFrame = capacities.sumOf { it.toLong() }
+        if (bytesPerFrame <= 0L) return false
+        val slotCount = minOf(
+            BurstCaptureConfig.MAX_FRAMES.toLong(),
+            BurstCaptureConfig.MAX_RING_BUFFER_BYTES / bytesPerFrame
+        ).toInt()
+        if (slotCount < 2) {
+            Log.e(
+                SR_TAG,
+                "burst skipped: YUV frame needs ${bytesPerFrame}B; ring budget=" +
+                    "${BurstCaptureConfig.MAX_RING_BUFFER_BYTES}B permits fewer than two frames"
+            )
+            failActiveBurstLocked(IllegalStateException("burst skipped: ring memory budget permits fewer than two frames"))
+            return false
+        }
+        try {
+            repeat(slotCount) {
+                analysisRingSlots += AnalysisFrameSlot(
+                    yBuffer = ByteBuffer.allocateDirect(capacities[0]),
+                    uBuffer = ByteBuffer.allocateDirect(capacities[1]),
+                    vBuffer = ByteBuffer.allocateDirect(capacities[2])
+                )
+            }
+        } catch (error: OutOfMemoryError) {
+            resetAnalysisRingLocked()
+            Log.e(SR_TAG, "burst skipped: unable to allocate pooled YUV ring buffers", error)
+            failActiveBurstLocked(IllegalStateException("burst skipped: YUV ring allocation failed", error))
+            return false
+        }
+        analysisRingWidth = proxy.width
+        analysisRingHeight = proxy.height
+        analysisRingPlaneCapacities = capacities
+        analysisRingMemoryBytes = bytesPerFrame * slotCount
+        analysisRingWriteIndex = 0
+        val collector = activeBurst
+        if (collector != null) {
+            collector.expectedFrames = minOf(collector.requestedFrames, slotCount)
+            if (collector.expectedFrames < 2) {
+                failActiveBurstLocked(IllegalStateException("burst skipped: fewer than two pooled frames fit the memory budget"))
+                return false
+            }
+        }
+        Log.i(
+            SR_TAG,
+            "burst ring allocated dimensions=${proxy.width}x${proxy.height} slots=$slotCount " +
+                "bytes=$analysisRingMemoryBytes budget=${BurstCaptureConfig.MAX_RING_BUFFER_BYTES}"
+        )
+        return true
+    }
+
+    private fun copyPlaneToSlot(source: ByteBuffer, destination: ByteBuffer): Boolean {
+        if (source.remaining() > destination.capacity()) return false
+        destination.clear()
+        destination.put(source)
+        destination.flip()
+        return true
+    }
+
+    private fun nextWritableRingSlotLocked(): AnalysisFrameSlot? {
+        if (analysisRingSlots.isEmpty()) return null
+        repeat(analysisRingSlots.size) {
+            val index = analysisRingWriteIndex % analysisRingSlots.size
+            analysisRingWriteIndex = (index + 1) % analysisRingSlots.size
+            val slot = analysisRingSlots[index]
+            if (!slot.reserved) return slot
+        }
+        return null
+    }
+
+    private fun completeBurstCollectorLocked(collector: BurstCollector) {
+        if (collector.slots.size < 2) {
+            failActiveBurstLocked(IllegalStateException("burst skipped: fewer than two frames collected"))
+            return
+        }
+        val frameList = collector.slots.map { it.asBurstFrame() }
+        val batch = BurstBatch(
+            frames = frameList,
+            width = collector.width,
+            height = collector.height,
+            rotationDegrees = collector.rotationDegrees,
+            mirrorHorizontally = collector.mirrorHorizontally,
+            referenceFrameIndex = 0,
+            requestedMode = collector.mergeMode
+        )
+        if (activeBurst === collector) activeBurst = null
+        collector.completed.complete(batch)
+        Log.i(
+            SR_TAG,
+            "burst ring snapshot complete frames=${frameList.size}/${collector.expectedFrames} " +
+                "dimensions=${batch.width}x${batch.height} rotation=${batch.rotationDegrees} " +
+                "mode=${batch.requestedMode} referenceCandidate=sharpest-Y-pending"
         )
     }
 
-    private fun copyToDirectBuffer(buffer: ByteBuffer): ByteBuffer {
-        val source = buffer.duplicate()
-        val direct = ByteBuffer.allocateDirect(source.remaining())
-        direct.put(source)
-        direct.flip()
-        return direct
+    private fun failActiveBurst(error: Throwable) {
+        synchronized(burstRingLock) { failActiveBurstLocked(error) }
+    }
+
+    private fun failActiveBurstLocked(error: Throwable) {
+        val collector = activeBurst ?: return
+        activeBurst = null
+        collector.slots.forEach { it.reserved = false }
+        collector.slots.clear()
+        collector.completed.completeExceptionally(error)
+    }
+
+    private fun cancelActiveBurst(reason: String) {
+        synchronized(burstRingLock) {
+            val collector = activeBurst ?: return
+            Log.w(SR_TAG, "burst cancelled reason=$reason")
+            failActiveBurstLocked(IllegalStateException("burst skipped: $reason"))
+        }
+    }
+
+    private fun releaseBurstCollector(collector: BurstCollector?) {
+        if (collector == null) return
+        synchronized(burstRingLock) {
+            if (activeBurst === collector) activeBurst = null
+            collector.slots.forEach { it.reserved = false }
+            collector.slots.clear()
+        }
+    }
+
+    private fun resetAnalysisRingLocked() {
+        analysisRingSlots.clear()
+        analysisRingWidth = 0
+        analysisRingHeight = 0
+        analysisRingPlaneCapacities = IntArray(0)
+        analysisRingMemoryBytes = 0L
+        analysisRingWriteIndex = 0
+        lastAnalysisSampleNs = 0L
+        lastLoggedAnalysisSize = ""
+        lastRingFullLogNs = 0L
     }
 
     @Volatile private var srInitialized = false
@@ -1537,21 +2088,33 @@ open class CameraEngine(appContext: Context?) {
             return MergeAttempt(elapsedMs = elapsedMs, error = reason)
         }
 
-        if (batch.frames.isEmpty()) return skipped("ImageAnalysis burst contains no frames")
+        if (frameCount < 2) return skipped("burst skipped: native merge requires at least two selected frames")
+        if (batch.requestedMode == MergeMode.OFF) return skipped("burst skipped: MergeMode.OFF")
         if (!NativeBridge.isLoaded()) {
-            batch.frames.clear()
             return skipped("native bridge is not loaded")
+        }
+        if (batch.requestedMode != MergeMode.SIMPLE) {
+            Log.w(
+                SR_TAG,
+                "merge mode requested=${batch.requestedMode} is staged for a later phase; " +
+                    "executing current SIMPLE baseline only"
+            )
         }
 
         Log.i(
             SR_TAG,
             "merge optional input source=ImageAnalysis YUV=${batch.width}x${batch.height} " +
-                "frames=$frameCount captureSource=ImageCapture " +
-                "captureDimensions=${captureDimensions?.first}x${captureDimensions?.second} " +
+                "frames=$frameCount referenceIndex=${batch.referenceFrameIndex} mode=${batch.requestedMode} " +
+                "captureSource=ImageCapture captureDimensions=${captureDimensions?.first}x${captureDimensions?.second} " +
                 "mergeResultUsedForSR=false"
         )
         val jobId = try {
-            NativeBridge.submitBurst(batch.width, batch.height, batch.frames)
+            NativeBridge.submitBurst(
+                batch.width,
+                batch.height,
+                batch.frames,
+                referenceFrameIndex = batch.referenceFrameIndex
+            )
         } catch (error: CancellationException) {
             throw error
         } catch (error: Throwable) {
@@ -1559,8 +2122,8 @@ open class CameraEngine(appContext: Context?) {
                 "burst submission ${error.javaClass.simpleName}: ${error.message ?: "no detail"}"
             )
         } finally {
-            // Native copies the plane bytes synchronously in submitBurst.
-            batch.frames.clear()
+            // Native copies the plane bytes synchronously; reserved pool slots
+            // remain protected until captureBurst releases this batch.
         }
         if (jobId < 0) {
             return skipped(
@@ -1785,7 +2348,7 @@ open class CameraEngine(appContext: Context?) {
         foregroundActive = false
         pendingVideoStart = false
         stopVideo()
-        activeBurst = null
+        cancelActiveBurst("camera closed")
         unbindUseCases()
         if (NativeBridge.isLoaded()) {
             NativeBridge.shutdownSuperRes()
