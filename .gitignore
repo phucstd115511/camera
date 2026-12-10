@@ -1,0 +1,16 @@
+# Toolchain lives inside the repo folder but must never ship in the APK.
+/toolchain/
+
+# Build output
+.gradle/
+build/
+app/build/
+.cxx/
+*.apk
+*.aab
+*.iml
+
+# Local machine config
+local.properties
+.idea/
+.DS_Store

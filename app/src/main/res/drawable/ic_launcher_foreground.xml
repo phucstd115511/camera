@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Lens ring -->
+    <path
+        android:fillColor="#9AA4B8"
+        android:pathData="M54,30a24,24 0 1,0 0,48a24,24 0 1,0 0,-48zM54,37a17,17 0 1,1 0,34a17,17 0 1,1 0,-34z" />
+    <!-- Inner optic -->
+    <path
+        android:fillColor="#14161C"
+        android:pathData="M54,43a11,11 0 1,0 0,22a11,11 0 1,0 0,-22z" />
+    <!-- Highlight -->
+    <path
+        android:fillColor="#D8E0F8"
+        android:pathData="M50,47a5,5 0 1,0 0,10a5,5 0 1,0 0,-10z" />
+</vector>

@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Magic Cam</string>
+    <string name="camera_error_generic">Camera unavailable. Check permissions.</string>
+    <string name="camera_error_no_lens">No camera lens found.</string>
+    <string name="permission_rationale_camera">ZoomForge needs camera access to capture and AI-enhance photos.</string>
+    <string name="permission_rationale_storage">ZoomForge needs storage access to save enhanced photos.</string>
+    <string name="capture_mode_burst">Burst %d</string>
+    <string name="capture_mode_single">Single</string>
+    <string name="ai_enhance">AI Enhance</string>
+    <string name="ai_enhance_summary">Post-capture super-resolution + denoise</string>
+    <string name="zoom">Zoom %s×</string>
+    <string name="focus">Focus</string>
+    <string name="shutter">Shutter %s s</string>
+    <string name="iso">ISO %d</string>
+    <string name="ev">EV %+.1f</string>
+    <string name="processing_idle">Ready</string>
+    <string name="processing_capturing">Capturing burst…</string>
+    <string name="processing_aligning">Aligning frames…</string>
+    <string name="processing_enhancing">AI enhancing…</string>
+    <string name="processing_done">Done</string>
+    <string name="processing_error">Processing failed</string>
+    <string name="review_before">Before</string>
+    <string name="review_after">After</string>
+    <string name="review_share">Share</string>
+    <string name="review_retake">Retake</string>
+    <string name="review_save">Save</string>
+    <string name="review_timings_full">Merge %1$d ms · AI %2$d ms · Total %3$d ms</string>
+    <string name="review_saved">Saved</string>
+    <string name="review_processing_ms">Processing %d ms</string>
+    <string name="review_frames_used">Frames used: %d</string>
+    <string name="review_no_result">No result to show.</string>
+    <string name="toast_burst_saved">Burst saved to storage</string>
+    <string name="toast_processing_started">AI pipeline started</string>
+</resources>

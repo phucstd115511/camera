@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Material 3 dark theme tuned for camera viewfinder -->
+    <color name="zoomforge_background">#FF0B0D10</color>
+    <color name="zoomforge_surface">#FF14161C</color>
+    <color name="zoomforge_surface_variant">#FF1F222B</color>
+    <color name="zoomforge_surface_high">#FF2A2E3A</color>
+
+    <color name="zoomforge_primary">#FF9AA4B8</color>
+    <color name="zoomforge_primary_container">#FF2B3344</color>
+    <color name="zoomforge_on_primary">#FF14181F</color>
+
+    <color name="zoomforge_secondary">#FFC9B0A0</color>
+    <color name="zoomforge_secondary_container">#FF3A2E26</color>
+
+    <color name="zoomforge_error">#FFFF6B6B</color>
+    <color name="zoomforge_error_container">#FF7A2222</color>
+
+    <!-- HUD chrome: high contrast, legible on bright scene -->
+    <color name="zoomforge_hud_background">#99000000</color>
+    <color name="zoomforge_hud_text">#FFFFFFFF</color>
+    <color name="zoomforge_hud_accent">#FF9AA4B8</color>
+    <color name="zoomforge_hud_warning">#FFFF6B6B</color>
+    <color name="zoomforge_hud_grid">#66FFFFFF</color>
+
+    <!-- Focus peaking / EV scale -->
+    <color name="zoomforge_peaking">#FF4ADE80</color>
+    <color name="zoomforge_ev_zero">#FFFFFFFF</color>
+    <color name="zoomforge_ev_pos">#FFFFC76B</color>
+    <color name="zoomforge_ev_neg">#FF6BB6FF</color>
+</resources>

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Platform theme only; all real styling is done in Compose
+         (MaterialTheme in ui/theme/Theme.kt). Using a Material3 parent here
+         would require the com.google.android.material dependency. -->
+    <style name="Theme_ZoomForge" parent="android:Theme.Material.NoActionBar">
+        <item name="android:statusBarColor">@color/zoomforge_surface</item>
+        <item name="android:navigationBarColor">@color/zoomforge_surface</item>
+        <item name="android:windowBackground">@color/zoomforge_background</item>
+        <item name="android:windowNoTitle">true</item>
+    </style>
+</resources>
