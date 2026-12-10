@@ -605,6 +605,22 @@ private fun InfoPanel(
                     color = MaterialTheme.colorScheme.primary
                 )
             }
+            val aiFallbackMessage = when {
+                result.srFallbackReason.isNotBlank() -> stringResource(
+                    R.string.review_ai_fallback,
+                    result.srFallbackReason
+                )
+                result.enhancedPath.isBlank() -> stringResource(R.string.review_ai_not_applied)
+                else -> null
+            }
+            aiFallbackMessage?.let { message ->
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
             Spacer(Modifier.height(12.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 Button(onClick = onShare, modifier = Modifier.weight(1f)) {

@@ -72,6 +72,7 @@ data class CaptureResult(
     val exposureTimeNs: Long = 0,
     val sensitivityIso: Int = 0,
     val evCompensation: Float = 0.0f,
+    val srFallbackReason: String = "",
     val timestampMs: Long = System.currentTimeMillis(),
     val mediaStoreUri: String = ""
 ) : Parcelable

@@ -2,12 +2,16 @@ package com.magiccam.native
 
 import com.google.common.truth.Truth.assertThat
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
 
 /**
  * Verifies the JNI bridge contract without loading native code:
  *   - isLoaded() is false before loadLibrary()
  *   - submitBurst() returns -1 when not loaded
+ *   - SR initialization/inference fail cleanly when native code is not loaded
  */
+@RunWith(RobolectricTestRunner::class)
 class NativeBridgeContractTest {
 
     @Test
@@ -38,6 +42,41 @@ class NativeBridgeContractTest {
     fun retrieveMergedBitmap_returnsNull_whenNotLoaded() {
         resetForTest()
         assertThat(NativeBridge.retrieveMergedBitmap(0)).isNull()
+    }
+
+    @Test
+    fun initSuperRes_returnsFalse_whenNotLoaded() {
+        resetForTest()
+        assertThat(
+            NativeBridge.initSuperRes(
+                modelDir = "/cache/magiccam_sr",
+                paramName = "realesr-general-x4v3.param",
+                binName = "realesr-general-x4v3.bin",
+                inputBlobName = "data",
+                outputBlobName = "output",
+                scale = 4,
+                tileSize = 256,
+                overlap = 32,
+                numThreads = 4,
+                useGpu = true,
+                maxOutputPixels = 36_000_000L,
+                claheClip = 2.0f,
+                claheGrid = 8,
+                sharpenAmount = 0.35f
+            )
+        ).isFalse()
+    }
+
+    @Test
+    fun runSuperResolution_returnsNull_whenNotLoaded() {
+        resetForTest()
+        assertThat(NativeBridge.runSuperResolution(0)).isNull()
+    }
+
+    @Test
+    fun lastSuperResError_reportsBridgeNotLoaded() {
+        resetForTest()
+        assertThat(NativeBridge.lastSuperResError()).isEqualTo("native bridge is not loaded")
     }
 
     private fun resetForTest() {

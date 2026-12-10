@@ -1,0 +1,28 @@
+package com.magiccam.camera
+
+/** Single source of truth for the bundled Real-ESRGAN general-x4v3 NCNN pair. */
+internal object SuperResModelSpec {
+    const val PARAM_FILE = "realesr-general-x4v3.param"
+    const val BIN_FILE = "realesr-general-x4v3.bin"
+    const val INPUT_BLOB = "data"
+    const val OUTPUT_BLOB = "output"
+
+    const val PARAM_BYTES = 6_339L
+    const val BIN_BYTES = 2_435_272L
+    const val PARAM_SHA256 = "77e97ac977c2572ca9d94374a098407845f4fc76eed82cf03c70c9c829b61af3"
+    const val BIN_SHA256 = "01450f4a79b81c0f1f3eeefc31121167886125c25e41a6d4773e8ec8062528a1"
+
+    const val SCALE = 4
+    const val TILE_SIZE = 256
+    const val OVERLAP = 32
+    const val NUM_THREADS = 4
+    const val USE_GPU = true
+    const val CLAHE_CLIP = 2.0f
+    const val CLAHE_GRID = 8
+    const val SHARPEN_AMOUNT = 0.35f
+
+    // Tiled inference still needs a stitched output and review bitmap. Bound
+    // the scaled pixel count so oversized camera frames fall back before a
+    // large allocation can trigger process-wide OOM.
+    const val MAX_OUTPUT_PIXELS = 36_000_000L
+}

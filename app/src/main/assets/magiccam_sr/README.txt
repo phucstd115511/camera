@@ -24,9 +24,26 @@ Source snapshot for the NCNN-exported files:
   https://github.com/TheSuperHackers/GeneralsTools/tree/b802b9a09062c5c3ba8f79cd16f33142663ed904/Tools/realesrgan-ncnn-vulkan/realesrgan-ncnn-vulkan-v0.2.0-windows/models
 
 The upstream Real-ESRGAN project is https://github.com/xinntao/Real-ESRGAN.
-Redistribution notice: see LICENSE-Real-ESRGAN.txt in this directory.
+Keep both license notices in this directory when redistributing:
+  LICENSE-realesrgan-ncnn-vulkan-MIT.txt — exact LICENSE from the pinned
+  NCNN Windows release bundle; MIT notices for Xintao Wang and nihui.
+  LICENSE-Real-ESRGAN.txt — BSD 3-Clause notice from the official
+  Real-ESRGAN repository.
 
 NCNN must still be enabled in the Android native build (see ncnn.dir in
 local.properties). If NCNN is unavailable or model initialization/inference
 fails, capture continues with the Phase 2 burst-merged image; the app does
 not fabricate SR output.
+
+Independent source verification (2026-12-10): GitHub Contents API metadata at
+the pinned commit reports upstream blob SHA ce1d3f8a3b5e89526825d6d9da7e3f65d4be7fda
+for the .bin; the bundled file has that exact Git blob SHA. The upstream .param
+blob SHA is 376392ab98b6f6e21bfa76927b86040e1ef1be40 (6,410 bytes); the
+bundled 6,339-byte graph matches after removing trailing horizontal whitespace.
+The pinned release bundle's LICENSE (Git blob SHA
+e8ea6d78d0c63ae4038b7169e5d029e67ce9673b; 2,228 bytes) is MIT for Xintao
+Wang and nihui; the file above is an exact copy. The official Real-ESRGAN
+repository's LICENSE is BSD 3-Clause; its bundled notice has the same terms,
+with line wrapping normalized and this project attribution appended. Neither
+notice contains a non-commercial restriction; retain both notices and comply
+with their respective conditions when redistributing.

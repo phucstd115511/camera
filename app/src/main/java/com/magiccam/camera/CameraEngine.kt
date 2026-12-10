@@ -53,9 +53,11 @@ import com.magiccam.util.exifRotationDegrees
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
+import java.security.MessageDigest
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -75,6 +77,7 @@ import kotlin.coroutines.resumeWithException
 import kotlin.math.roundToInt
 
 private const val TAG = "MagicCam/CameraX"
+private const val SR_TAG = "MAGICCAM_SR"
 private const val FLASH_OFF = 0
 private const val FLASH_AUTO = 1
 private const val FLASH_ON = 2
@@ -693,7 +696,16 @@ open class CameraEngine(appContext: Context?) {
                 mediaUri = photoResult.getOrNull()
                 val batch = frameDeferred?.await()
 
-                val processed = batch?.let { processBurst(it) }
+                val burstOutcome = batch?.let { processBurst(it) }
+                val processed = burstOutcome?.capture
+                val fallbackReason = when {
+                    burstOutcome == null && _ui.value.aiEnhanceEnabled ->
+                        "Burst analysis frames were unavailable; saved the CameraX still without AI."
+                    burstOutcome == null ->
+                        "AI enhancement was turned off; saved the CameraX still."
+                    !burstOutcome.fallbackReason.isNullOrBlank() -> burstOutcome.fallbackReason.orEmpty()
+                    else -> processed?.srFallbackReason.orEmpty()
+                }
                 val fallbackPath = mediaUri?.let { uri -> copyMediaStorePhotoToCache(uri) }
                 var sourcePath = processed?.sourcePath?.takeIf(String::isNotBlank)
                     ?: fallbackPath
@@ -722,7 +734,8 @@ open class CameraEngine(appContext: Context?) {
                     exposureTimeNs = _ui.value.exposureTimeNs,
                     sensitivityIso = _ui.value.sensitivityIso,
                     evCompensation = _ui.value.evCompensation,
-                    mediaStoreUri = mediaUri?.toString().orEmpty()
+                    mediaStoreUri = mediaUri?.toString().orEmpty(),
+                    srFallbackReason = fallbackReason
                 ) ?: CaptureResult(
                     sourcePath = sourcePath!!,
                     framesUsed = batch?.frames?.size ?: 1,
@@ -732,9 +745,24 @@ open class CameraEngine(appContext: Context?) {
                     exposureTimeNs = _ui.value.exposureTimeNs,
                     sensitivityIso = _ui.value.sensitivityIso,
                     evCompensation = _ui.value.evCompensation,
-                    mediaStoreUri = mediaUri?.toString().orEmpty()
+                    mediaStoreUri = mediaUri?.toString().orEmpty(),
+                    srFallbackReason = fallbackReason
                 )
-                _ui.update { it.copy(processingState = ProcessingState.Done, processingProgress = 100, lastError = null) }
+                val aiFallbackStatus = if (captureResult.srFallbackReason.isNotBlank()) {
+                    val savedFile = File(sourcePath!!)
+                    Log.w(
+                        SR_TAG,
+                        "photo saved without AI path=${savedFile.absolutePath} bytes=${savedFile.length()} " +
+                            "reason=${captureResult.srFallbackReason}"
+                    )
+                    "Ảnh đã lưu nhưng chưa tăng cường AI"
+                } else {
+                    null
+                }
+                _ui.update {
+                    it.copy(processingState = ProcessingState.Done, processingProgress = 100,
+                        lastError = aiFallbackStatus)
+                }
                 onResult(captureResult)
                 callbackSent = true
             } catch (error: Exception) {
@@ -1160,7 +1188,10 @@ open class CameraEngine(appContext: Context?) {
                 }
                 file.absolutePath
             } catch (error: Exception) {
-                Log.e(TAG, "Could not export merged bitmap", error)
+                Log.e(SR_TAG, "Could not export $tag bitmap job=$jobId: ${error.message}", error)
+                null
+            } catch (error: OutOfMemoryError) {
+                Log.e(SR_TAG, "Out of memory exporting $tag bitmap job=$jobId; retaining the prior photo", error)
                 null
             } finally {
                 if (outputBitmap !== bitmap && !outputBitmap.isRecycled) outputBitmap.recycle()
@@ -1169,97 +1200,311 @@ open class CameraEngine(appContext: Context?) {
         }
     }
 
-    private suspend fun ensureSuperResInitialized(): Boolean {
-        val ctx = context ?: return false
-        return withContext(Dispatchers.IO) {
-            if (srInitialized) return@withContext true
-            if (!NativeBridge.isLoaded()) return@withContext false
-            val modelDir = File(ctx.cacheDir, "magiccam_sr").apply { mkdirs() }
-            val paramName = "realesr-general-x4v3.param"
-            val binName = "realesr-general-x4v3.bin"
-            val ok = try {
-                copyAssetToFile("magiccam_sr/$paramName", File(modelDir, paramName))
-                copyAssetToFile("magiccam_sr/$binName", File(modelDir, binName))
-                NativeBridge.initSuperRes(
-                    modelDir = modelDir.absolutePath,
-                    paramName = paramName,
-                    binName = binName,
-                    scale = 4,
-                    tileSize = 256,
-                    overlap = 32,
-                    numThreads = 4,
-                    useGpu = true,
-                    claheClip = 2.0f,
-                    claheGrid = 8,
-                    sharpenAmount = 0.35f
-                )
-            } catch (error: Exception) {
-                Log.e(TAG, "Super-resolution initialization failed", error)
-                false
-            }
-            srInitialized = ok
-            ok
-        }
-    }
-
     @Volatile private var srInitialized = false
 
-    private fun copyAssetToFile(assetPath: String, dest: File) {
-        val ctx = context ?: throw IllegalStateException("No application context")
-        ctx.assets.open(assetPath).use { input ->
-            FileOutputStream(dest).use { output -> input.copyTo(output) }
+    private data class SuperResAttempt(
+        val result: SuperResResult?,
+        val fallbackReason: String?,
+        val elapsedMs: Long
+    )
+
+    private data class BurstProcessOutcome(
+        val capture: CaptureResult?,
+        val fallbackReason: String?
+    )
+
+    /** Returns null when an NCNN engine is ready, otherwise a diagnostic reason. */
+    private suspend fun ensureSuperResInitialized(): String? {
+        val ctx = context ?: run {
+            val reason = "Application context is unavailable"
+            Log.e(SR_TAG, "init fallback: $reason")
+            return reason
+        }
+        return withContext(Dispatchers.IO) {
+            if (srInitialized) return@withContext null
+            if (!NativeBridge.isLoaded()) {
+                val reason = "Native library/pipeline is not loaded"
+                Log.e(SR_TAG, "init fallback: $reason")
+                return@withContext reason
+            }
+
+            val modelDir = File(ctx.cacheDir, "magiccam_sr")
+            if (!modelDir.isDirectory && !modelDir.mkdirs()) {
+                val reason = "Could not create model cache directory ${modelDir.absolutePath}"
+                Log.e(SR_TAG, "init fallback: $reason")
+                return@withContext reason
+            }
+
+            val paramFile = File(modelDir, SuperResModelSpec.PARAM_FILE)
+            val binFile = File(modelDir, SuperResModelSpec.BIN_FILE)
+            val initStartNs = System.nanoTime()
+            try {
+                val (paramBytes, paramSha) = copyAssetToFile(
+                    "magiccam_sr/${SuperResModelSpec.PARAM_FILE}", paramFile,
+                    SuperResModelSpec.PARAM_BYTES, SuperResModelSpec.PARAM_SHA256
+                )
+                val (binBytes, binSha) = copyAssetToFile(
+                    "magiccam_sr/${SuperResModelSpec.BIN_FILE}", binFile,
+                    SuperResModelSpec.BIN_BYTES, SuperResModelSpec.BIN_SHA256
+                )
+                Log.i(
+                    SR_TAG,
+                    "model assets verified param=${paramFile.absolutePath} bytes=$paramBytes sha256=$paramSha " +
+                        "bin=${binFile.absolutePath} bytes=$binBytes sha256=$binSha"
+                )
+
+                fun initialize(useGpu: Boolean): Boolean = NativeBridge.initSuperRes(
+                    modelDir = modelDir.absolutePath,
+                    paramName = SuperResModelSpec.PARAM_FILE,
+                    binName = SuperResModelSpec.BIN_FILE,
+                    inputBlobName = SuperResModelSpec.INPUT_BLOB,
+                    outputBlobName = SuperResModelSpec.OUTPUT_BLOB,
+                    scale = SuperResModelSpec.SCALE,
+                    tileSize = SuperResModelSpec.TILE_SIZE,
+                    overlap = SuperResModelSpec.OVERLAP,
+                    numThreads = SuperResModelSpec.NUM_THREADS,
+                    useGpu = useGpu,
+                    maxOutputPixels = SuperResModelSpec.MAX_OUTPUT_PIXELS,
+                    claheClip = SuperResModelSpec.CLAHE_CLIP,
+                    claheGrid = SuperResModelSpec.CLAHE_GRID,
+                    sharpenAmount = SuperResModelSpec.SHARPEN_AMOUNT
+                )
+
+                if (initialize(SuperResModelSpec.USE_GPU)) {
+                    srInitialized = true
+                    Log.i(
+                        SR_TAG,
+                        "init succeeded backend=vulkan-requested scale=${SuperResModelSpec.SCALE} " +
+                            "tile=${SuperResModelSpec.TILE_SIZE} overlap=${SuperResModelSpec.OVERLAP} " +
+                            "elapsedMs=${(System.nanoTime() - initStartNs) / 1_000_000L}"
+                    )
+                    null
+                } else {
+                    val gpuFailure = NativeBridge.lastSuperResError()
+                        ?: "Vulkan-requested NCNN initialization failed without details"
+                    Log.w(SR_TAG, "Vulkan init failed: $gpuFailure; retrying NCNN initialization on CPU")
+                    if (initialize(useGpu = false)) {
+                        srInitialized = true
+                        Log.w(
+                            SR_TAG,
+                            "CPU init succeeded after Vulkan failure; scale=${SuperResModelSpec.SCALE} " +
+                                "elapsedMs=${(System.nanoTime() - initStartNs) / 1_000_000L}"
+                        )
+                        null
+                    } else {
+                        val cpuFailure = NativeBridge.lastSuperResError()
+                            ?: "CPU NCNN initialization failed without details"
+                        srInitialized = false
+                        val reason = "Vulkan initialization failed: $gpuFailure; CPU initialization failed: $cpuFailure"
+                        Log.e(SR_TAG, "init fallback: $reason")
+                        reason
+                    }
+                }
+            } catch (error: UnsatisfiedLinkError) {
+                srInitialized = false
+                val reason = "Native SR entry point unavailable: ${error.message ?: "link error"}"
+                Log.e(SR_TAG, "init fallback: $reason", error)
+                reason
+            } catch (error: Exception) {
+                srInitialized = false
+                val reason = "Model asset copy/verification or NCNN initialization failed: " +
+                    (error.message ?: error.javaClass.simpleName)
+                Log.e(SR_TAG, "init fallback: $reason", error)
+                reason
+            }
         }
     }
 
-    private suspend fun runSuperResolution(jobId: Int): SuperResResult? {
-        if (!NativeBridge.isLoaded()) return null
+    private fun copyAssetToFile(
+        assetPath: String,
+        dest: File,
+        expectedBytes: Long,
+        expectedSha256: String
+    ): Pair<Long, String> {
+        val ctx = context ?: throw IllegalStateException("No application context")
+        val temp = File(dest.parentFile, "${dest.name}.tmp")
+        val digest = MessageDigest.getInstance("SHA-256")
+        var copiedBytes = 0L
+        try {
+            ctx.assets.open(assetPath).use { input ->
+                FileOutputStream(temp).use { output ->
+                    val buffer = ByteArray(32 * 1024)
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        if (read == 0) continue
+                        output.write(buffer, 0, read)
+                        digest.update(buffer, 0, read)
+                        copiedBytes += read
+                    }
+                }
+            }
+            val actualSha256 = digest.digest().joinToString(separator = "") { byte ->
+                "%02x".format(byte.toInt() and 0xff)
+            }
+            check(copiedBytes == expectedBytes) {
+                "$assetPath size mismatch: expected=$expectedBytes actual=$copiedBytes"
+            }
+            check(actualSha256 == expectedSha256) {
+                "$assetPath SHA-256 mismatch: expected=$expectedSha256 actual=$actualSha256"
+            }
+            if (dest.exists() && !dest.delete()) {
+                throw IllegalStateException("Could not replace cached model file ${dest.absolutePath}")
+            }
+            if (!temp.renameTo(dest)) {
+                temp.copyTo(dest, overwrite = true)
+                check(temp.delete()) { "Could not remove temporary model file ${temp.absolutePath}" }
+            }
+            check(dest.isFile && dest.length() == expectedBytes) {
+                "Cached model file was not written completely: ${dest.absolutePath}"
+            }
+            return copiedBytes to actualSha256
+        } catch (error: Exception) {
+            temp.delete()
+            throw error
+        }
+    }
+
+    private suspend fun runSuperResolution(jobId: Int): SuperResAttempt {
+        if (!NativeBridge.isLoaded()) {
+            val reason = "Native library/pipeline is not loaded before inference"
+            srInitialized = false
+            Log.e(SR_TAG, "fallback: job=$jobId reason=$reason; keeping merged image")
+            return SuperResAttempt(null, reason, 0L)
+        }
         val startNs = System.nanoTime()
-        val result = NativeBridge.runSuperResolution(jobId)
+        val result = try {
+            NativeBridge.runSuperResolution(jobId)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: UnsatisfiedLinkError) {
+            val elapsed = (System.nanoTime() - startNs) / 1_000_000L
+            val reason = "Native SR entry point unavailable: ${error.message ?: "link error"}"
+            srInitialized = false
+            Log.e(SR_TAG, "fallback: job=$jobId elapsedMs=$elapsed reason=$reason", error)
+            return SuperResAttempt(null, reason, elapsed)
+        } catch (error: Exception) {
+            val elapsed = (System.nanoTime() - startNs) / 1_000_000L
+            val reason = "NCNN inference threw ${error.javaClass.simpleName}: ${error.message ?: "no detail"}"
+            srInitialized = false
+            Log.e(SR_TAG, "fallback: job=$jobId elapsedMs=$elapsed reason=$reason", error)
+            return SuperResAttempt(null, reason, elapsed)
+        }
         val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
         if (result == null || !result.ok) {
-            Log.w(TAG, "Super-resolution failed after ${elapsedMs}ms")
-            return null
+            val reason = NativeBridge.lastSuperResError()
+                ?: if (result == null) "Native SR inference returned no result" else "Native SR result reported failure"
+            if (reason.contains("engine not initialised", ignoreCase = true) ||
+                reason.contains("CPU initialization failed", ignoreCase = true)
+            ) {
+                srInitialized = false
+            }
+            Log.e(
+                SR_TAG,
+                "fallback: job=$jobId elapsedMs=$elapsedMs reason=$reason; keeping merged image"
+            )
+            return SuperResAttempt(null, reason, elapsedMs)
         }
-        return result
+        Log.i(
+            SR_TAG,
+            "inference complete job=$jobId backend=${result.backend} tiles=${result.tilesProcessed} " +
+                "totalMs=${result.totalMs} tileMs=${result.tileMs} wallMs=$elapsedMs"
+        )
+        return SuperResAttempt(result, null, elapsedMs)
     }
 
-    private suspend fun processBurst(batch: BurstBatch): CaptureResult? {
-        if (batch.frames.isEmpty() || !NativeBridge.isLoaded()) return null
+    private suspend fun processBurst(batch: BurstBatch): BurstProcessOutcome {
+        fun fallback(reason: String): BurstProcessOutcome {
+            Log.e(SR_TAG, "fallback: ${batch.width}x${batch.height} reason=$reason")
+            return BurstProcessOutcome(null, reason)
+        }
+
+        if (batch.frames.isEmpty()) return fallback("Burst contains no frames")
+        if (!NativeBridge.isLoaded()) {
+            return fallback("Native library/pipeline is not loaded; cannot align or run NCNN")
+        }
         _ui.update { it.copy(processingState = ProcessingState.AligningAndMerging) }
-        val jobId = NativeBridge.submitBurst(batch.width, batch.height, batch.frames)
+        val jobId = try {
+            NativeBridge.submitBurst(batch.width, batch.height, batch.frames)
+        } catch (error: UnsatisfiedLinkError) {
+            return fallback("Native burst entry point unavailable: ${error.message ?: "link error"}")
+        } catch (error: Exception) {
+            return fallback("Burst submission threw ${error.javaClass.simpleName}: ${error.message ?: "no detail"}")
+        }
         if (jobId < 0) {
-            Log.e(TAG, "Native bridge rejected burst frames")
-            return null
+            val reason = NativeBridge.lastSuperResError() ?: "Native bridge rejected burst frames"
+            return fallback("Burst submission failed: $reason")
         }
         try {
-            val merge = NativeBridge.alignAndMerge(jobId) ?: return null
-            if (merge.fallback == 2) return null
+            val merge = NativeBridge.alignAndMerge(jobId)
+                ?: return fallback("Native align/merge returned no result: ${NativeBridge.lastSuperResError() ?: "no detail"}")
+            if (merge.fallback == 2) {
+                return fallback("Burst merge produced no image: ${merge.error ?: "no native detail"}")
+            }
             val mergedPath = exportMergedBitmap(
                 jobId,
                 "merged",
                 batch.rotationDegrees,
                 batch.mirrorHorizontally
-            ) ?: return null
+            ) ?: return fallback("Could not export the burst-merged image; camera still will be retained")
+            val mergedFile = File(mergedPath)
+            Log.i(
+                SR_TAG,
+                "merged image ready job=$jobId path=${mergedFile.absolutePath} bytes=${mergedFile.length()} " +
+                    "frames=${merge.framesUsed} mergeMs=${merge.totalMs}"
+            )
+
             var enhancedPath = ""
             var srMs = 0.0
             var srBackend = ""
             var srTiles = 0
+            var srFallbackReason: String? = null
             if (_ui.value.aiEnhanceEnabled) {
                 _ui.update { it.copy(processingState = ProcessingState.EnhancingAI) }
-                val sr = if (ensureSuperResInitialized()) runSuperResolution(jobId) else null
-                if (sr != null) {
-                    srMs = sr.totalMs
-                    srBackend = sr.backend
-                    srTiles = sr.tilesProcessed
-                    enhancedPath = exportMergedBitmap(
-                        jobId,
-                        "enhanced",
-                        batch.rotationDegrees,
-                        batch.mirrorHorizontally
-                    ).orEmpty()
+                val srStartedNs = System.nanoTime()
+                val initFailure = ensureSuperResInitialized()
+                if (initFailure != null) {
+                    srMs = (System.nanoTime() - srStartedNs) / 1_000_000.0
+                    srFallbackReason = "NCNN initialization failed: $initFailure"
+                } else {
+                    val attempt = runSuperResolution(jobId)
+                    val sr = attempt.result
+                    srMs = sr?.totalMs ?: attempt.elapsedMs.toDouble()
+                    if (sr == null) {
+                        srFallbackReason = attempt.fallbackReason ?: "NCNN inference failed without details"
+                    } else {
+                        srBackend = sr.backend
+                        srTiles = sr.tilesProcessed
+                        enhancedPath = exportMergedBitmap(
+                            jobId,
+                            "enhanced",
+                            batch.rotationDegrees,
+                            batch.mirrorHorizontally
+                        ).orEmpty()
+                        if (enhancedPath.isBlank()) {
+                            srFallbackReason = "NCNN produced output but the enhanced image could not be exported"
+                        } else {
+                            val enhancedFile = File(enhancedPath)
+                            Log.i(
+                                SR_TAG,
+                                "enhanced image saved job=$jobId path=${enhancedFile.absolutePath} " +
+                                    "bytes=${enhancedFile.length()} backend=$srBackend tiles=$srTiles"
+                            )
+                        }
+                    }
                 }
+            } else {
+                srFallbackReason = "AI enhancement was turned off by the user"
             }
-            return CaptureResult(
+
+            if (!srFallbackReason.isNullOrBlank()) {
+                Log.w(
+                    SR_TAG,
+                    "fallback job=$jobId saved=${mergedFile.absolutePath} bytes=${mergedFile.length()} " +
+                        "reason=$srFallbackReason"
+                )
+            }
+            val capture = CaptureResult(
                 sourcePath = mergedPath,
                 enhancedPath = enhancedPath,
                 processingMs = (merge.totalMs + srMs).toLong(),
@@ -1273,13 +1518,23 @@ open class CameraEngine(appContext: Context?) {
                 focusDistance = _ui.value.focusDistance,
                 exposureTimeNs = _ui.value.exposureTimeNs,
                 sensitivityIso = _ui.value.sensitivityIso,
-                evCompensation = _ui.value.evCompensation
+                evCompensation = _ui.value.evCompensation,
+                srFallbackReason = srFallbackReason.orEmpty()
             )
+            return BurstProcessOutcome(capture, srFallbackReason)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: UnsatisfiedLinkError) {
+            val reason = "Native burst/SR entry point unavailable: ${error.message ?: "link error"}"
+            Log.e(SR_TAG, "fallback job=$jobId reason=$reason", error)
+            return BurstProcessOutcome(null, reason)
         } catch (error: Exception) {
-            Log.e(TAG, "Burst processing failed", error)
-            return null
+            val reason = "Burst processing failed: ${error.message ?: error.javaClass.simpleName}"
+            Log.e(SR_TAG, "fallback job=$jobId reason=$reason", error)
+            return BurstProcessOutcome(null, reason)
         } finally {
-            NativeBridge.releaseJob(jobId)
+            runCatching { NativeBridge.releaseJob(jobId) }
+                .onFailure { error -> Log.e(SR_TAG, "job release failed job=$jobId: ${error.message}", error) }
         }
     }
 

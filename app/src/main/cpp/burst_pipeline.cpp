@@ -8,7 +8,9 @@
 
 #include <opencv2/imgproc.hpp>
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -21,13 +23,20 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include <sys/stat.h>
 
 #if defined(__ANDROID__)
 #include <android/log.h>
 #define ZF_LOG(...) __android_log_print(ANDROID_LOG_INFO, "ZoomForge/Native", __VA_ARGS__)
+#define SR_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "MAGICCAM_SR", __VA_ARGS__)
+#define SR_LOGW(...) __android_log_print(ANDROID_LOG_WARN, "MAGICCAM_SR", __VA_ARGS__)
+#define SR_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "MAGICCAM_SR", __VA_ARGS__)
 #else
 #include <cstdio>
 #define ZF_LOG(...) std::fprintf(stderr, __VA_ARGS__)
+#define SR_LOGI(...) do { std::fprintf(stderr, "MAGICCAM_SR I: "); std::fprintf(stderr, __VA_ARGS__); std::fprintf(stderr, "\n"); } while (0)
+#define SR_LOGW(...) do { std::fprintf(stderr, "MAGICCAM_SR W: "); std::fprintf(stderr, __VA_ARGS__); std::fprintf(stderr, "\n"); } while (0)
+#define SR_LOGE(...) do { std::fprintf(stderr, "MAGICCAM_SR E: "); std::fprintf(stderr, __VA_ARGS__); std::fprintf(stderr, "\n"); } while (0)
 #endif
 
 namespace {
@@ -49,6 +58,37 @@ bool requiredPlaneBytes(int rows, int columns, int rowStride, int pixelStride,
     if (precedingRows > (maxSize - bytesInLastRow) / stride) return false;
     requiredBytes = precedingRows * stride + bytesInLastRow;
     return true;
+}
+
+long long fileSizeOrMinusOne(const std::string& path) {
+    struct stat info {};
+    if (stat(path.c_str(), &info) != 0 || info.st_size < 0) return -1;
+    return static_cast<long long>(info.st_size);
+}
+
+bool shouldRetrySuperResOnCpu(const std::string& error) {
+    const auto contains = [&error](const char* needle) {
+        const size_t needleLength = std::char_traits<char>::length(needle);
+        return std::search(error.begin(), error.end(), needle, needle + needleLength,
+            [](unsigned char lhs, unsigned char rhs) {
+                return std::tolower(lhs) == std::tolower(rhs);
+            }) != error.end();
+    };
+    // CPU retry cannot fix model/configuration errors and can worsen memory
+    // pressure. Match memory diagnostics case-insensitively across OpenCV and
+    // NCNN error formats before deciding to retry.
+    return !contains("pixel guard") &&
+           !contains("output scale") &&
+           !contains("model output") &&
+           !contains("configured model scale") &&
+           !contains("invalid super-resolution") &&
+           !contains("invalid input") &&
+           !contains("out of memory") &&
+           !contains("insufficient memory") &&
+           !contains("failed to allocate") &&
+           !contains("allocation failed") &&
+           !contains("bad_alloc") &&
+           !contains("bad alloc");
 }
 
 }  // namespace
@@ -270,22 +310,46 @@ public:
                          const std::string& binName,
                          const SuperResConfig& cfg) override {
         std::lock_guard<std::mutex> lock(srMutex_);
+        const std::string paramPath = modelDir + "/" + paramName;
+        const std::string binPath = modelDir + "/" + binName;
+        SR_LOGI("init requested modelDir=%s param=%s bytes=%lld bin=%s bytes=%lld "
+                "input=%s output=%s scale=%d tile=%d overlap=%d threads=%d "
+                "useGpu=%d maxOutputPixels=%llu",
+                modelDir.c_str(), paramPath.c_str(), fileSizeOrMinusOne(paramPath),
+                binPath.c_str(), fileSizeOrMinusOne(binPath),
+                cfg.inputBlobName.c_str(), cfg.outputBlobName.c_str(), cfg.scale,
+                cfg.tileSize, cfg.overlap, cfg.numThreads, cfg.useGpu ? 1 : 0,
+                static_cast<unsigned long long>(cfg.maxOutputPixels));
         if (!srEngine_) srEngine_ = createSuperResEngine();
         if (!srEngine_) {
             setError("createSuperResEngine() returned null");
+            SR_LOGE("init failed: createSuperResEngine() returned null");
             return -1;
         }
 
         try {
             const int32_t result = srEngine_->init(modelDir, paramName, binName, cfg);
             if (result != 0) {
-                setError("SR init failed: " + srEngine_->lastError());
+                const std::string reason = srEngine_->lastError();
+                setError("SR init failed: " + reason);
+                SR_LOGE("init failed model=%s reason=%s", paramName.c_str(), reason.c_str());
                 return -1;
             }
             srConfig_ = cfg;
+            srModelDir_ = modelDir;
+            srParamName_ = paramName;
+            srBinName_ = binName;
+            setError("");
+            SR_LOGI("init ready model=%s backend=%s scale=%d tile=%d overlap=%d "
+                    "maxOutputPixels=%llu",
+                    paramName.c_str(), cfg.useGpu ? "vulkan-requested" : "cpu",
+                    cfg.scale, cfg.tileSize, cfg.overlap,
+                    static_cast<unsigned long long>(cfg.maxOutputPixels));
             return 0;
         } catch (const std::exception& error) {
-            setError(std::string("SR init exception: ") + error.what());
+            const std::string reason = std::string("SR init exception: ") + error.what();
+            setError(reason);
+            SR_LOGE("init exception model=%s reason=%s", paramName.c_str(), reason.c_str());
             return -1;
         }
     }
@@ -297,8 +361,10 @@ public:
             std::lock_guard<std::mutex> lock(mutex_);
             const auto it = jobs_.find(jobId);
             if (it == jobs_.end() || it->second->merged.empty()) {
-                setError("no merged image for job " + std::to_string(jobId));
-                outResult.error = "no merged image";
+                const std::string reason = "no merged image for job " + std::to_string(jobId);
+                setError(reason);
+                outResult.error = reason;
+                SR_LOGE("fallback job=%d reason=%s", jobId, reason.c_str());
                 return -1;
             }
             job = std::move(it->second);
@@ -313,10 +379,65 @@ public:
             std::lock_guard<std::mutex> lock(srMutex_);
             initialized = srEngine_ && srEngine_->isInitialized();
             if (initialized) {
+                SR_LOGI("inference start job=%d input=%dx%d model=%s backend=%s "
+                        "scale=%d tile=%d overlap=%d maxOutputPixels=%llu",
+                        jobId, job->merged.cols, job->merged.rows,
+                        srParamName_.c_str(),
+                        srConfig_.useGpu ? "vulkan-requested" : "cpu",
+                        srConfig_.scale, srConfig_.tileSize, srConfig_.overlap,
+                        static_cast<unsigned long long>(srConfig_.maxOutputPixels));
                 try {
                     result = srEngine_->process(job->merged, srConfig_);
+                } catch (const std::bad_alloc&) {
+                    result.error = "out of memory during SR inference";
                 } catch (const std::exception& error) {
                     result.error = std::string("SR inference exception: ") + error.what();
+                }
+
+                if (!result.ok && srConfig_.useGpu &&
+                    shouldRetrySuperResOnCpu(result.error)) {
+                    const std::string gpuError = result.error.empty()
+                        ? "Vulkan inference failed without details" : result.error;
+                    SR_LOGW("Vulkan inference failed for job=%d: %s; retrying on CPU",
+                            jobId, gpuError.c_str());
+                    const SuperResConfig cpuConfig = [&]() {
+                        SuperResConfig copy = srConfig_;
+                        copy.useGpu = false;
+                        return copy;
+                    }();
+                    try {
+                        srEngine_->shutdown();
+                        const int32_t cpuInit = srEngine_->init(
+                            srModelDir_, srParamName_, srBinName_, cpuConfig);
+                        if (cpuInit != 0) {
+                            result.error = "Vulkan inference failed: " + gpuError +
+                                "; CPU initialization failed: " + srEngine_->lastError();
+                        } else {
+                            srConfig_ = cpuConfig;
+                            SuperResResult cpuResult = srEngine_->process(
+                                job->merged, srConfig_);
+                            if (cpuResult.ok) {
+                                result = std::move(cpuResult);
+                                SR_LOGW("CPU retry succeeded for job=%d tiles=%d "
+                                        "totalMs=%.2f",
+                                        jobId, result.tilesProcessed, result.totalMs);
+                            } else {
+                                const std::string cpuError = cpuResult.error.empty()
+                                    ? "CPU inference failed without details" : cpuResult.error;
+                                result.error = "Vulkan inference failed: " + gpuError +
+                                    "; CPU retry failed: " + cpuError;
+                                result.backend = "ncnn-cpu";
+                            }
+                        }
+                    } catch (const std::bad_alloc&) {
+                        result.error = "Vulkan inference failed: " + gpuError +
+                            "; out of memory during CPU retry";
+                        result.backend = "ncnn-cpu";
+                    } catch (const std::exception& error) {
+                        result.error = "Vulkan inference failed: " + gpuError +
+                            "; CPU retry exception: " + error.what();
+                        result.backend = "ncnn-cpu";
+                    }
                 }
             }
         }
@@ -325,23 +446,34 @@ public:
             outResult.error = "super-resolution engine not initialised";
             outResult.backend = "none";
             setError(outResult.error);
+            SR_LOGE("fallback job=%d input=%dx%d reason=%s; keeping merged image",
+                    jobId, job->merged.cols, job->merged.rows, outResult.error.c_str());
             std::lock_guard<std::mutex> lock(mutex_);
             jobs_[jobId] = std::move(job);
             return -1;
         }
         if (!result.ok) {
             outResult = std::move(result);
-            setError(outResult.error.empty() ? "super-resolution failed" : outResult.error);
+            if (outResult.error.empty()) outResult.error = "super-resolution failed";
+            setError(outResult.error);
+            SR_LOGE("fallback job=%d input=%dx%d reason=%s; keeping merged image",
+                    jobId, job->merged.cols, job->merged.rows, outResult.error.c_str());
             std::lock_guard<std::mutex> lock(mutex_);
             jobs_[jobId] = std::move(job);
             return -1;
         }
 
         job->merged = result.output;
+        SR_LOGI("inference succeeded job=%d backend=%s input=%dx%d output=%dx%d "
+                "tiles=%d totalMs=%.2f tileMs=%.2f postMs=%.2f",
+                jobId, result.backend.c_str(),
+                job->width, job->height, job->merged.cols, job->merged.rows,
+                result.tilesProcessed, result.totalMs, result.tileMs, result.postMs);
         {
             std::lock_guard<std::mutex> lock(mutex_);
             jobs_[jobId] = std::move(job);
         }
+        setError("");
         outResult = std::move(result);
         return 0;
     }
@@ -353,6 +485,10 @@ public:
             srEngine_.reset();
         }
         srConfig_ = SuperResConfig{};
+        srModelDir_.clear();
+        srParamName_.clear();
+        srBinName_.clear();
+        SR_LOGI("super-resolution engine shut down");
     }
 
     void releaseJob(int32_t jobId) override {
@@ -402,6 +538,9 @@ private:
     std::atomic<NativeImageHandle> nextHandle_{1};
     std::unique_ptr<SuperResEngine> srEngine_;
     SuperResConfig srConfig_;
+    std::string srModelDir_;
+    std::string srParamName_;
+    std::string srBinName_;
 };
 
 std::unique_ptr<BurstPipeline> createPipeline() {

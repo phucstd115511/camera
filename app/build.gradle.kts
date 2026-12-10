@@ -61,6 +61,12 @@ android {
         buildConfig = true
     }
 
+    // Keep the NCNN model pair uncompressed in the APK for direct asset access
+    // and to avoid recompressing opaque graph/weight files.
+    androidResources {
+        noCompress += listOf("param", "bin")
+    }
+
     packaging {
         resources {
             excludes += "/META-INF/{LICENSE2.0,LICENSE,NOTICE}"

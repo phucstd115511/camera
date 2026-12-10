@@ -60,7 +60,7 @@ if(ANDROID)
         target_compile_definitions(zoomforge_native PRIVATE ZOOMFORGE_HAVE_NCNN=1)
         message(STATUS "NCNN enabled: ${NCNN_DIR}/${ANDROID_ABI}")
     else()
-        message(STATUS "NCNN not found — super-resolution uses the fallback backend")
+        message(STATUS "NCNN not found — compiling SR stub; AI enhancement is disabled in this binary")
     endif()
 
     # Prevent model-specific configurations from allocating oversized tiles.
@@ -77,4 +77,11 @@ else()
     )
     target_link_libraries(align_merge_test ${OpenCV_LIBS})
     add_test(NAME align_merge_test COMMAND align_merge_test)
+
+    add_executable(super_res_model_contract_test super_res_model_contract_test.cpp)
+    target_include_directories(
+        super_res_model_contract_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+    )
+    add_test(NAME super_res_model_contract_test COMMAND super_res_model_contract_test)
 endif()

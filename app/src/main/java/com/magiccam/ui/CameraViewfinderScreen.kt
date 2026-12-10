@@ -1021,7 +1021,7 @@ private fun ProcessingBanner(state: CameraUiState) {
         ProcessingState.CapturingBurst -> "Đang chụp…"
         ProcessingState.AligningAndMerging -> "Đang ghép ảnh…"
         ProcessingState.EnhancingAI -> "Đang tăng cường AI…"
-        ProcessingState.Done -> "Hoàn tất"
+        ProcessingState.Done -> state.lastError ?: "Hoàn tất"
         ProcessingState.Error -> state.lastError ?: "Đã xảy ra lỗi"
     } ?: return
     Surface(

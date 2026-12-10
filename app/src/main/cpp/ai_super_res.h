@@ -17,6 +17,7 @@
 #pragma once
 
 #include <opencv2/core.hpp>
+#include <cstdint>
 #include <string>
 #include <memory>
 #include <vector>
@@ -29,6 +30,7 @@ struct SuperResConfig {
     int overlap = 32;             // overlap between adjacent tiles
     int numThreads = 4;           // CPU threads for NCNN
     bool useGpu = true;           // Vulkan when available
+    std::uint64_t maxOutputPixels = 36'000'000ULL;  // Guard scaled output allocations
     float claheClip = 2.0f;       // CLAHE clip limit
     int claheGrid = 8;            // CLAHE grid size
     float sharpenAmount = 0.35f;  // unsharp mask amount (0 = off)
@@ -71,8 +73,8 @@ public:
     virtual std::string lastError() const = 0;
 };
 
-// Factory: create the concrete engine. Returns nullptr if NCNN is not
-// available in this build (e.g. host build without NCNN).
+// Factory: create the concrete engine. If NCNN is unavailable, returns a
+// stub engine whose init/process methods report that reason to the caller.
 std::unique_ptr<SuperResEngine> createSuperResEngine();
 
 }  // namespace zoomforge
