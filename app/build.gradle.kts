@@ -31,15 +31,15 @@ android {
             cmake {
                 cppFlags += "-std=c++17"
                 cppFlags += "-fexceptions"
-                // Optional NCNN SDK root. Set ncnn.dir in local.properties;
-                // without it the app uses the graceful no-NCNN fallback.
+                // NCNN SDK root. A stub-only build must explicitly enable
+                // ZOOMFORGE_ALLOW_SR_STUB in CMake.
                 localProp("ncnn.dir")?.let { arguments += "-DNCNN_DIR=$it" }
                 localProp("opencv.dir")?.let { arguments += "-DOpenCV_DIR=$it" }
                 arguments += "-DANDROID_STL=c++_static"
             }
         }
         ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+            abiFilters += listOf("arm64-v8a")
         }
     }
 

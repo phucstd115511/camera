@@ -76,12 +76,14 @@ app/
 - OpenCV Android SDK 4.x. The native build intentionally fails fast when
   `OpenCV_DIR` is not configured; alignment/merge depends on OpenCV core,
   imgproc and video modules.
-- NCNN is optional at build time, but required for AI super-resolution. If
-  `ncnn.dir` is absent, CMake deliberately builds a stub that reports
-  `NCNN not available in this build`; captures still save the original or
-  burst-merged photo and the review screen explains that AI was skipped.
-  Configure an NCNN Android SDK with matching `arm64-v8a`, `armeabi-v7a`, and
-  `x86_64` packages to enable the real backend.
+- NCNN is required for the default Android native build and AI super-resolution.
+  Set `ncnn.dir` in `local.properties` to the NCNN SDK root, which must contain
+  `<ABI>/include/ncnn/net.h` and `<ABI>/lib/cmake/ncnn/ncnnConfig.cmake`.
+  CMake resolves the ABI package directory directly and bypasses Android
+  package-root re-rooting. A no-NCNN stub build is permitted only when CMake is
+  explicitly configured with `-DZOOMFORGE_ALLOW_SR_STUB=ON`; captures then keep
+  using the original or burst-merged photo without AI. The current Gradle ABI
+  filter is temporarily limited to `arm64-v8a` for the supplied NCNN package.
 - The real `realesr-general-x4v3.param` / `.bin` pair is bundled under
   `app/src/main/assets/magiccam_sr/` and copied afresh to `cacheDir/magiccam_sr/`
   before JNI initialization. Reference size and SHA-256 values are warning-only
