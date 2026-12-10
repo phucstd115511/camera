@@ -15,9 +15,11 @@
 #include <vector>
 #include <atomic>
 #include <cstdint>
+#include <exception>
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <new>
 
 #include "burst_pipeline.h"
 
@@ -114,36 +116,54 @@ jint Java_com_magiccam_native_NativeBridge_nativeSubmitBurst(
     jintArray uStrides, jintArray uPixelStrides,
     jintArray vStrides, jintArray vPixelStrides,
     jlongArray yLengths, jlongArray uLengths, jlongArray vLengths,
-    jlongArray timestampsNs) {
+    jlongArray timestampsNs, jlongArray exposureTimesNs,
+    jintArray sensitivitiesIso, jlongArray frameDurationsNs,
+    jdoubleArray sharpnessScores, jintArray frameWidths,
+    jintArray frameHeights, jint referenceFrameIndex) {
     clearJniException(self, env);
     (void)ptr;
-    if (frameCount <= 0 || frameCount > 16 || width <= 0 || height <= 0 ||
+    if (frameCount < 2 || frameCount > 12 || width <= 0 || height <= 0 ||
         (width & 1) != 0 || (height & 1) != 0 ||
+        referenceFrameIndex < 0 || referenceFrameIndex >= frameCount ||
         !yPtrs || !uPtrs || !vPtrs || !yStrides ||
         !yPixelStrides || !uStrides || !uPixelStrides || !vStrides ||
-        !vPixelStrides || !yLengths || !uLengths || !vLengths || !timestampsNs) {
+        !vPixelStrides || !yLengths || !uLengths || !vLengths || !timestampsNs ||
+        !exposureTimesNs || !sensitivitiesIso || !frameDurationsNs || !sharpnessScores ||
+        !frameWidths || !frameHeights) {
         return -1;
     }
 
     const auto arrayLengthMatches = [env, frameCount](jarray array) {
         return array && env->GetArrayLength(array) == frameCount;
     };
-    if (!arrayLengthMatches(yPtrs) || !arrayLengthMatches(uPtrs) ||
-        !arrayLengthMatches(vPtrs) || !arrayLengthMatches(yStrides) ||
-        !arrayLengthMatches(yPixelStrides) || !arrayLengthMatches(uStrides) ||
-        !arrayLengthMatches(uPixelStrides) || !arrayLengthMatches(vStrides) ||
-        !arrayLengthMatches(vPixelStrides) || !arrayLengthMatches(yLengths) ||
-        !arrayLengthMatches(uLengths) || !arrayLengthMatches(vLengths) ||
-        !arrayLengthMatches(timestampsNs)) {
+    const bool arraysMatch =
+        arrayLengthMatches(yPtrs) && arrayLengthMatches(uPtrs) &&
+        arrayLengthMatches(vPtrs) && arrayLengthMatches(yStrides) &&
+        arrayLengthMatches(yPixelStrides) && arrayLengthMatches(uStrides) &&
+        arrayLengthMatches(uPixelStrides) && arrayLengthMatches(vStrides) &&
+        arrayLengthMatches(vPixelStrides) && arrayLengthMatches(yLengths) &&
+        arrayLengthMatches(uLengths) && arrayLengthMatches(vLengths) &&
+        arrayLengthMatches(timestampsNs) && arrayLengthMatches(exposureTimesNs) &&
+        arrayLengthMatches(sensitivitiesIso) && arrayLengthMatches(frameDurationsNs) &&
+        arrayLengthMatches(sharpnessScores) && arrayLengthMatches(frameWidths) &&
+        arrayLengthMatches(frameHeights);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
         return -1;
     }
+    if (!arraysMatch) return -1;
 
-    auto* p = pipeline();
-    if (!p) return -1;
+    zoomforge::BurstPipeline* p = nullptr;
+    try {
+        p = pipeline();
+        if (!p) return -1;
 
     std::vector<jlong> yAddresses(frameCount), uAddresses(frameCount), vAddresses(frameCount);
     std::vector<jlong> yBytes(frameCount), uBytes(frameCount), vBytes(frameCount);
     std::vector<jlong> timestamps(frameCount);
+    std::vector<jlong> exposureTimes(frameCount), frameDurations(frameCount);
+    std::vector<jint> sensitivities(frameCount), frameWidthValues(frameCount), frameHeightValues(frameCount);
+    std::vector<jdouble> sharpness(frameCount);
     std::vector<jint> yRows(frameCount), yPixels(frameCount);
     std::vector<jint> uRows(frameCount), uPixels(frameCount);
     std::vector<jint> vRows(frameCount), vPixels(frameCount);
@@ -161,6 +181,12 @@ jint Java_com_magiccam_native_NativeBridge_nativeSubmitBurst(
     env->GetLongArrayRegion(uLengths, 0, frameCount, uBytes.data());
     env->GetLongArrayRegion(vLengths, 0, frameCount, vBytes.data());
     env->GetLongArrayRegion(timestampsNs, 0, frameCount, timestamps.data());
+    env->GetLongArrayRegion(exposureTimesNs, 0, frameCount, exposureTimes.data());
+    env->GetIntArrayRegion(sensitivitiesIso, 0, frameCount, sensitivities.data());
+    env->GetLongArrayRegion(frameDurationsNs, 0, frameCount, frameDurations.data());
+    env->GetDoubleArrayRegion(sharpnessScores, 0, frameCount, sharpness.data());
+    env->GetIntArrayRegion(frameWidths, 0, frameCount, frameWidthValues.data());
+    env->GetIntArrayRegion(frameHeights, 0, frameCount, frameHeightValues.data());
     if (env->ExceptionCheck()) {
         env->ExceptionClear();
         return -1;
@@ -187,10 +213,38 @@ jint Java_com_magiccam_native_NativeBridge_nativeSubmitBurst(
         frame.uBytes = static_cast<size_t>(uBytes[i]);
         frame.vBytes = static_cast<size_t>(vBytes[i]);
         frame.timestampNs = timestamps[i];
+        frame.width = frameWidthValues[i];
+        frame.height = frameHeightValues[i];
+        frame.exposureTimeNs = exposureTimes[i];
+        frame.sensitivityIso = sensitivities[i];
+        frame.frameDurationNs = frameDurations[i];
+        frame.sharpnessScore = sharpness[i];
         frames.push_back(frame);
     }
 
-    return p->submitBurst(width, height, frames);
+    return p->submitBurst(width, height, frames, referenceFrameIndex);
+    } catch (const std::bad_alloc&) {
+        if (p) {
+            try { p->setError("out of memory while preparing JNI burst metadata"); } catch (...) {}
+        }
+        __android_log_print(ANDROID_LOG_ERROR, "MAGICCAM_SR",
+                            "burst JNI failed: out of memory");
+        return -1;
+    } catch (const std::exception& error) {
+        if (p) {
+            try { p->setError(std::string("burst JNI failed: ") + error.what()); } catch (...) {}
+        }
+        __android_log_print(ANDROID_LOG_ERROR, "MAGICCAM_SR",
+                            "burst JNI failed: %s", error.what());
+        return -1;
+    } catch (...) {
+        if (p) {
+            try { p->setError("burst JNI failed with an unknown exception"); } catch (...) {}
+        }
+        __android_log_print(ANDROID_LOG_ERROR, "MAGICCAM_SR",
+                            "burst JNI failed with an unknown exception");
+        return -1;
+    }
 }
 
 // Returns a 4-element jobjectArray even on a merge failure:

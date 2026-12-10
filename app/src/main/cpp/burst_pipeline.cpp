@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -128,7 +129,8 @@ public:
     }
 
     int32_t submitBurst(int32_t width, int32_t height,
-                        const std::vector<BurstFrameRef>& frames) override {
+                        const std::vector<BurstFrameRef>& frames,
+                        int32_t referenceFrameIndex) override {
         if (width <= 0 || height <= 0 || (width & 1) != 0 || (height & 1) != 0) {
             setError("YUV 4:2:0 dimensions must be positive and even");
             return -1;
@@ -137,20 +139,30 @@ public:
             setError("empty burst");
             return -1;
         }
+        if (referenceFrameIndex < -1 ||
+            referenceFrameIndex >= static_cast<int32_t>(frames.size())) {
+            setError("reference frame index is outside the submitted burst");
+            return -1;
+        }
 
         const int chromaWidth = width / 2;
         const int chromaHeight = height / 2;
-        auto job = std::make_unique<StoredJob>();
-        job->width = width;
-        job->height = height;
-        job->frames.reserve(frames.size());
+        std::unique_ptr<StoredJob> job;
+        const auto nativePlaneCopyStart = std::chrono::steady_clock::now();
+        std::uint64_t copiedPlaneBytes = 0;
 
         try {
+            job = std::make_unique<StoredJob>();
+            job->width = width;
+            job->height = height;
+            job->referenceFrameIndex = referenceFrameIndex;
+            job->frames.reserve(frames.size());
             for (const BurstFrameRef& frame : frames) {
                 size_t yRequired = 0;
                 size_t uRequired = 0;
                 size_t vRequired = 0;
                 if (!frame.yPlane || !frame.uPlane || !frame.vPlane ||
+                    frame.width != width || frame.height != height ||
                     !requiredPlaneBytes(height, width, frame.yStride,
                                         frame.yPixelStride, yRequired) ||
                     !requiredPlaneBytes(chromaHeight, chromaWidth, frame.uStride,
@@ -164,28 +176,66 @@ public:
                 }
 
                 StoredFrame stored;
-                stored.timestampNs = frame.timestampNs;
                 stored.yStride = frame.yStride;
                 stored.yPixelStride = frame.yPixelStride;
                 stored.uStride = frame.uStride;
                 stored.uPixelStride = frame.uPixelStride;
                 stored.vStride = frame.vStride;
                 stored.vPixelStride = frame.vPixelStride;
+                stored.width = frame.width;
+                stored.height = frame.height;
+                stored.timestampNs = frame.timestampNs;
+                stored.exposureTimeNs = frame.exposureTimeNs;
+                stored.sensitivityIso = frame.sensitivityIso;
+                stored.frameDurationNs = frame.frameDurationNs;
+                stored.sharpnessScore = frame.sharpnessScore;
                 stored.y.assign(frame.yPlane, frame.yPlane + yRequired);
                 stored.u.assign(frame.uPlane, frame.uPlane + uRequired);
                 stored.v.assign(frame.vPlane, frame.vPlane + vRequired);
+                copiedPlaneBytes += static_cast<std::uint64_t>(yRequired) +
+                                    static_cast<std::uint64_t>(uRequired) +
+                                    static_cast<std::uint64_t>(vRequired);
                 job->frames.push_back(std::move(stored));
             }
         } catch (const std::bad_alloc&) {
             setError("out of memory while copying burst planes");
             return -1;
+        } catch (const std::exception& error) {
+            setError(std::string("burst frame copy failed: ") + error.what());
+            return -1;
+        } catch (...) {
+            setError("burst frame copy failed with an unknown exception");
+            return -1;
         }
 
+        const double nativePlaneCopyMs = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - nativePlaneCopyStart).count();
         const int32_t jobId = nextJobId_.fetch_add(1, std::memory_order_relaxed);
         job->jobId = jobId;
-        {
+        SR_LOGI("burst stored jobId=%d dimensions=%dx%d frames=%zu referenceIndex=%d "
+                "nativePlaneCopyMs=%.3f nativeYuvBytes=%llu",
+                jobId, width, height, frames.size(), referenceFrameIndex,
+                nativePlaneCopyMs, static_cast<unsigned long long>(copiedPlaneBytes));
+        for (size_t index = 0; index < frames.size(); ++index) {
+            const BurstFrameRef& frame = frames[index];
+            SR_LOGI("burst frame metadata index=%zu timestampNs=%lld dimensions=%dx%d "
+                    "exposureNs=%lld iso=%d frameDurationNs=%lld sharpness=%.3f "
+                    "strides=Y:%d/%d,U:%d/%d,V:%d/%d",
+                    index, static_cast<long long>(frame.timestampNs), frame.width, frame.height,
+                    static_cast<long long>(frame.exposureTimeNs), frame.sensitivityIso,
+                    static_cast<long long>(frame.frameDurationNs), frame.sharpnessScore,
+                    frame.yStride, frame.yPixelStride, frame.uStride, frame.uPixelStride,
+                    frame.vStride, frame.vPixelStride);
+        }
+        try {
             std::lock_guard<std::mutex> lock(mutex_);
             jobs_[jobId] = std::move(job);
+        } catch (const std::bad_alloc&) {
+            setError("out of memory while registering burst job");
+            return -1;
+        } catch (const std::exception& error) {
+            setError(std::string("could not register burst job: ") + error.what());
+            return -1;
         }
 
         ZF_LOG("submitBurst: jobId=%d frames=%d %dx%d (+%lld ms)",
@@ -249,19 +299,25 @@ public:
         outResult.framesInput = static_cast<int32_t>(job->frames.size());
         const auto conversionStart = std::chrono::steady_clock::now();
         std::vector<cv::Mat> framesBgr;
+        std::vector<int> convertedFrameIndices;
         try {
             framesBgr.reserve(job->frames.size());
-            for (const StoredFrame& frame : job->frames) {
+            convertedFrameIndices.reserve(job->frames.size());
+            for (size_t frameIndex = 0; frameIndex < job->frames.size(); ++frameIndex) {
+                const StoredFrame& frame = job->frames[frameIndex];
                 try {
                     cv::Mat bgr = yuv420ToBgr(
                         frame.y.data(), frame.u.data(), frame.v.data(),
-                        job->width, job->height,
+                        frame.width, frame.height,
                         frame.yStride, frame.yPixelStride,
                         frame.uStride, frame.uPixelStride,
                         frame.vStride, frame.vPixelStride);
-                    if (!bgr.empty()) framesBgr.push_back(std::move(bgr));
+                    if (!bgr.empty()) {
+                        framesBgr.push_back(std::move(bgr));
+                        convertedFrameIndices.push_back(static_cast<int>(frameIndex));
+                    }
                 } catch (const cv::Exception& error) {
-                    ZF_LOG("YUV conversion skipped a frame: %s", error.what());
+                    SR_LOGW("YUV conversion skipped frame=%zu: %s", frameIndex, error.what());
                 }
             }
         } catch (const std::bad_alloc&) {
@@ -281,6 +337,8 @@ public:
         }
         const double conversionMs = std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - conversionStart).count();
+        SR_LOGI("burst stage jobId=%d stage=yuv-to-bgr frames=%zu dimensions=%dx%d elapsedMs=%.3f",
+                jobId, framesBgr.size(), job->width, job->height, conversionMs);
 
         if (framesBgr.empty()) {
             outResult.error = "all frames failed YUV->BGR";
@@ -289,9 +347,23 @@ public:
             return -1;
         }
 
+        AlignConfig alignConfig;
+        if (job->referenceFrameIndex >= 0) {
+            const auto reference = std::find(
+                convertedFrameIndices.begin(), convertedFrameIndices.end(),
+                job->referenceFrameIndex);
+            if (reference != convertedFrameIndices.end()) {
+                alignConfig.referenceFrameIndex = static_cast<int>(
+                    std::distance(convertedFrameIndices.begin(), reference));
+            } else {
+                SR_LOGW("requested reference frame=%d was not converted; native sharpness selection will be used",
+                        job->referenceFrameIndex);
+            }
+        }
+
         MergeResult merge;
         try {
-            merge = zoomforge::alignAndMerge(framesBgr, AlignConfig{});
+            merge = zoomforge::alignAndMerge(framesBgr, alignConfig);
         } catch (const cv::Exception& error) {
             outResult.error = std::string("align/merge OpenCV exception: ") + error.what();
             outResult.fallbackReason = 2;
@@ -336,6 +408,12 @@ public:
         outResult.fallbackReason = merge.fallbackReason;
         outResult.totalMs = conversionMs + merge.timings.totalMs;
         outResult.error = merge.error;
+        SR_LOGI("burst stages jobId=%d referenceIndex=%d framesInput=%d framesAligned=%d "
+                "conversionMs=%.3f sharpnessMs=%.3f alignMs=%.3f mergeMs=%.3f "
+                "nativeTotalMs=%.3f",
+                jobId, merge.referenceFrameIndex, merge.framesInput, merge.framesAligned,
+                conversionMs, merge.timings.sharpnessMs, merge.timings.alignMs,
+                merge.timings.mergeMs, outResult.totalMs);
         const size_t mergedFrames = job->frames.size();
         job->merged = merge.merged;
         job->frames.clear();
@@ -1016,6 +1094,12 @@ private:
         int32_t vStride = 0;
         int32_t vPixelStride = 1;
         int64_t timestampNs = 0;
+        int32_t width = 0;
+        int32_t height = 0;
+        int64_t exposureTimeNs = 0;
+        int32_t sensitivityIso = 0;
+        int64_t frameDurationNs = 0;
+        double sharpnessScore = 0.0;
         std::vector<uint8_t> y;
         std::vector<uint8_t> u;
         std::vector<uint8_t> v;
@@ -1025,6 +1109,7 @@ private:
         int32_t jobId = -1;
         int32_t width = 0;
         int32_t height = 0;
+        int32_t referenceFrameIndex = -1;
         std::vector<StoredFrame> frames;
         cv::Mat merged;            // CV_8UC3 BGR, replaced by SR output on success
     };

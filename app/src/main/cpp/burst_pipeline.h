@@ -33,6 +33,12 @@ struct BurstFrameRef {
     size_t uBytes = 0;
     size_t vBytes = 0;
     int64_t timestampNs = 0;
+    int32_t width = 0;
+    int32_t height = 0;
+    int64_t exposureTimeNs = 0;
+    int32_t sensitivityIso = 0;
+    int64_t frameDurationNs = 0;
+    double sharpnessScore = 0.0;
 };
 
 struct BurstSubmitResult {
@@ -98,7 +104,8 @@ public:
     virtual int32_t submitBurst(
         int32_t width,
         int32_t height,
-        const std::vector<BurstFrameRef>& frames
+        const std::vector<BurstFrameRef>& frames,
+        int32_t referenceFrameIndex
     ) = 0;
 
     // Convert an Android Bitmap (RGBA_8888) into a native-owned BGR buffer.

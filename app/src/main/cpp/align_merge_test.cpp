@@ -56,6 +56,36 @@ static int test_two_shifted() {
     return 0;
 }
 
+static int test_requested_reference_index() {
+    cv::Mat requestedReference(64, 64, CV_8UC3, cv::Scalar(100, 100, 100));
+    cv::rectangle(requestedReference, cv::Rect(8, 8, 48, 48),
+                  cv::Scalar(255, 255, 255), 2);
+    cv::Mat sharperFrame(64, 64, CV_8UC3, cv::Scalar(100, 100, 100));
+    for (int y = 0; y < 64; y += 4) {
+        for (int x = 0; x < 64; x += 4) {
+            const int value = ((x / 4 + y / 4) & 1) == 0 ? 255 : 0;
+            cv::rectangle(sharperFrame, cv::Rect(x, y, 4, 4),
+                          cv::Scalar(value, value, value), -1);
+        }
+    }
+    cv::Mat requestedGray;
+    cv::Mat sharperGray;
+    cv::cvtColor(requestedReference, requestedGray, cv::COLOR_BGR2GRAY);
+    cv::cvtColor(sharperFrame, sharperGray, cv::COLOR_BGR2GRAY);
+    CHECK(zoomforge::computeSharpness(sharperGray) >
+              zoomforge::computeSharpness(requestedGray),
+          "fixture has a sharper non-requested frame");
+
+    zoomforge::AlignConfig config;
+    config.referenceFrameIndex = 1;
+    const auto result = zoomforge::alignAndMerge(
+        {cv::Mat(), requestedReference, sharperFrame}, config);
+    CHECK(result.referenceFrameIndex == 1,
+          "caller-selected input index remains reference when invalid frames are skipped");
+    CHECK(!result.merged.empty(), "requested-reference merge remains non-empty");
+    return 0;
+}
+
 static int test_sharpness_positive() {
     cv::Mat image(64, 64, CV_8UC1, cv::Scalar(128));
     cv::rectangle(image, cv::Rect(16, 16, 32, 32), cv::Scalar(255), -1);
@@ -100,6 +130,7 @@ int main() {
         {"single", test_single},
         {"two_identical", test_two_identical},
         {"two_shifted", test_two_shifted},
+        {"requested_reference_index", test_requested_reference_index},
         {"sharpness_positive", test_sharpness_positive},
         {"planar_yuv420", test_planar_yuv420},
         {"interleaved_yuv420", test_interleaved_yuv420},

@@ -22,6 +22,7 @@
 namespace zoomforge {
 
 struct AlignConfig {
+    int referenceFrameIndex = -1;    // input index selected by the Y-plane burst scorer; -1 = native sharpness selection
     int maxIterations = 60;
     double terminationEpsilon = 1e-7;
     double minSharpnessRatio = 0.20;   // reject frames < 20% as sharp as best
@@ -50,6 +51,7 @@ struct MergeResult {
     cv::Mat merged;             // CV_8UC3 BGR, aligned to reference space
     int framesInput = 0;
     int framesAligned = 0;
+    int referenceFrameIndex = -1; // index in the supplied BGR vector
     int fallbackReason = 0;     // 0 = merged, 1 = single best, 2 = empty
     StageTimings timings;
     std::string error;

@@ -220,11 +220,17 @@ MergeResult alignAndMerge(const std::vector<cv::Mat>& framesBgr,
     // CV_8UC3 frames; the validation also keeps this host API defensive.
     cv::Size frameSize;
     std::vector<cv::Mat> validFrames;
+    std::vector<int> validInputIndices;
     validFrames.reserve(framesBgr.size());
-    for (const cv::Mat& frame : framesBgr) {
+    validInputIndices.reserve(framesBgr.size());
+    for (size_t inputIndex = 0; inputIndex < framesBgr.size(); ++inputIndex) {
+        const cv::Mat& frame = framesBgr[inputIndex];
         if (frame.empty() || frame.type() != CV_8UC3) continue;
         if (frameSize.empty()) frameSize = frame.size();
-        if (frame.size() == frameSize) validFrames.push_back(frame);
+        if (frame.size() == frameSize) {
+            validFrames.push_back(frame);
+            validInputIndices.push_back(static_cast<int>(inputIndex));
+        }
     }
     if (validFrames.empty()) {
         result.fallbackReason = 2;
@@ -234,6 +240,7 @@ MergeResult alignAndMerge(const std::vector<cv::Mat>& framesBgr,
     if (validFrames.size() == 1) {
         result.merged = validFrames.front().clone();
         result.framesAligned = 1;
+        result.referenceFrameIndex = validInputIndices.front();
         result.fallbackReason = 1;
         return result;
     }
@@ -255,8 +262,16 @@ MergeResult alignAndMerge(const std::vector<cv::Mat>& framesBgr,
     result.timings.sharpnessMs = nowMs() - sharpnessStart;
 
     // --- Step 2: pick the sharpest frame as reference ----------------------
-    const int bestIndex = static_cast<int>(std::distance(
+    int bestIndex = static_cast<int>(std::distance(
         sharpness.begin(), std::max_element(sharpness.begin(), sharpness.end())));
+    if (cfg.referenceFrameIndex >= 0) {
+        const auto requested = std::find(
+            validInputIndices.begin(), validInputIndices.end(), cfg.referenceFrameIndex);
+        if (requested != validInputIndices.end()) {
+            bestIndex = static_cast<int>(std::distance(validInputIndices.begin(), requested));
+        }
+    }
+    result.referenceFrameIndex = validInputIndices[bestIndex];
     const double bestSharpness = sharpness[bestIndex];
     if (bestSharpness <= 0.0) {
         result.merged = validFrames[bestIndex].clone();
