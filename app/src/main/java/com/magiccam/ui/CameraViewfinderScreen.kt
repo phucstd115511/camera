@@ -1,14 +1,19 @@
 package com.magiccam.ui
 
+import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.hardware.camera2.CameraCharacteristics
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import android.view.ScaleGestureDetector
+import androidx.camera.view.PreviewView
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -61,8 +66,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -70,10 +75,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -82,19 +89,18 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.LifecycleOwner
 import com.magiccam.camera.CameraEngine
 import com.magiccam.domain.CameraUiState
+import com.magiccam.domain.CaptureMode
 import com.magiccam.domain.CaptureResult
 import com.magiccam.domain.FocusMode
 import com.magiccam.domain.ProcessingState
+import com.magiccam.util.applyExifOrientation
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlin.math.abs
-import kotlin.math.cos
-import kotlin.math.max
-import kotlin.math.sin
 
 private val PureBlack = Color(0xFF000000)
 private val CameraPill = Color(0xFF17181C)
@@ -106,8 +112,11 @@ fun CameraViewfinderScreen(
     state: CameraUiState,
     vm: CameraViewModel,
     lastCapture: CaptureResult?,
+    lifecycleOwner: LifecycleOwner,
     onCapture: () -> Unit,
-    onOpenLastCapture: () -> Unit
+    onOpenLastCapture: () -> Unit,
+    onOpenLastVideo: (String) -> Unit,
+    onRequestVideoAudioPermission: () -> Unit
 ) {
     val engine = vm.engine ?: return
     var settingsOpen by rememberSaveable { mutableStateOf(false) }
@@ -118,12 +127,16 @@ fun CameraViewfinderScreen(
     var countdown by rememberSaveable { mutableIntStateOf(0) }
     var timerRunning by rememberSaveable { mutableStateOf(false) }
     val coroutineScope = rememberCoroutineScope()
-    val lensFacing = state.availableCameras
-        .firstOrNull { it.id == state.selectedCameraId }
-        ?.lensFacing ?: CameraCharacteristics.LENS_FACING_BACK
-    val latestZoomState = rememberUpdatedState(state.zoomRatio)
+    var focusPoint by remember { mutableStateOf<Offset?>(null) }
+    var focusEventId by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(flashMode) { vm.setFlashMode(flashMode) }
+    LaunchedEffect(focusEventId) {
+        if (focusEventId > 0) {
+            delay(1_100)
+            focusPoint = null
+        }
+    }
     LaunchedEffect(nightModeOn) { vm.setNightMode(nightModeOn) }
 
     val busy = state.processingState == ProcessingState.CapturingBurst ||
@@ -148,6 +161,12 @@ fun CameraViewfinderScreen(
             }
         }
     }
+    val shutterAction: () -> Unit = when (state.captureMode) {
+        CaptureMode.Photo -> captureAction
+        CaptureMode.Video -> if (state.isRecording) ({ vm.stopVideo() }) else onRequestVideoAudioPermission
+    }
+    val shutterEnabled = state.isRecording ||
+        (state.cameraReady && !busy && !timerRunning)
 
     Box(modifier = Modifier.fillMaxSize().background(PureBlack)) {
         Column(Modifier.fillMaxSize()) {
@@ -159,81 +178,72 @@ fun CameraViewfinderScreen(
             ) {
                 AndroidView(
                     factory = { ctx ->
-                        val textureView = android.view.TextureView(ctx)
-                        textureView.surfaceTextureListener =
-                            object : android.view.TextureView.SurfaceTextureListener {
-                                override fun onSurfaceTextureAvailable(
-                                    surfaceTexture: android.graphics.SurfaceTexture,
-                                    width: Int,
-                                    height: Int
-                                ) {
-                                    val rotation = textureView.display?.rotation
-                                        ?: android.view.Surface.ROTATION_0
-                                    engine.attachSurface(
-                                        android.view.Surface(surfaceTexture),
-                                        surfaceTexture,
-                                        width,
-                                        height,
-                                        rotation
-                                    )
-                                    configurePreviewTransform(
-                                        textureView,
-                                        engine.ui.value.previewSize,
-                                        engine.ui.value.sensorOrientation,
-                                        lensFacing
-                                    )
-                                }
+                        PreviewView(ctx).apply {
+                            scaleType = PreviewView.ScaleType.FILL_CENTER
+                            var scaledThisGesture = false
+                            val scaleDetector = ScaleGestureDetector(
+                                ctx,
+                                object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                                    override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+                                        scaledThisGesture = true
+                                        return true
+                                    }
 
-                                override fun onSurfaceTextureSizeChanged(
-                                    surfaceTexture: android.graphics.SurfaceTexture,
-                                    width: Int,
-                                    height: Int
-                                ) {
-                                    val rotation = textureView.display?.rotation
-                                        ?: android.view.Surface.ROTATION_0
-                                    engine.updatePreviewViewport(width, height, rotation)
-                                    configurePreviewTransform(
-                                        textureView,
-                                        engine.ui.value.previewSize,
-                                        engine.ui.value.sensorOrientation,
-                                        lensFacing
-                                    )
+                                    override fun onScale(detector: ScaleGestureDetector): Boolean {
+                                        engine.zoomBy(detector.scaleFactor)
+                                        return true
+                                    }
                                 }
-
-                                override fun onSurfaceTextureDestroyed(
-                                    surfaceTexture: android.graphics.SurfaceTexture
-                                ): Boolean {
-                                    engine.detachSurface()
-                                    return true
+                            )
+                            setOnTouchListener { view, event ->
+                                when (event.actionMasked) {
+                                    android.view.MotionEvent.ACTION_DOWN -> scaledThisGesture = false
+                                    android.view.MotionEvent.ACTION_POINTER_DOWN -> scaledThisGesture = true
+                                    android.view.MotionEvent.ACTION_UP -> if (!scaledThisGesture) {
+                                        engine.focusAt(event.x, event.y)
+                                        val width = view.width.coerceAtLeast(1)
+                                        val height = view.height.coerceAtLeast(1)
+                                        focusPoint = Offset(
+                                            (event.x / width).coerceIn(0f, 1f),
+                                            (event.y / height).coerceIn(0f, 1f)
+                                        )
+                                        focusEventId++
+                                        view.performClick()
+                                    }
                                 }
-
-                                override fun onSurfaceTextureUpdated(
-                                    surfaceTexture: android.graphics.SurfaceTexture
-                                ) = Unit
+                                if (event.pointerCount > 1) scaledThisGesture = true
+                                scaleDetector.onTouchEvent(event)
+                                if (event.actionMasked == android.view.MotionEvent.ACTION_UP ||
+                                    event.actionMasked == android.view.MotionEvent.ACTION_CANCEL
+                                ) scaledThisGesture = false
+                                true
                             }
-                        textureView
-                    },
-                    update = { textureView ->
-                        configurePreviewTransform(
-                            textureView,
-                            state.previewSize,
-                            state.sensorOrientation,
-                            lensFacing
-                        )
-                    },
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .pointerInput(state.zoomMin, state.zoomMax) {
-                            var gestureZoom = latestZoomState.value
-                            detectTransformGestures { _, _, zoomChange, _ ->
-                                if (state.zoomMax > state.zoomMin && zoomChange != 1f) {
-                                    gestureZoom = (gestureZoom * zoomChange)
-                                        .coerceIn(state.zoomMin, state.zoomMax)
-                                    vm.setZoom(gestureZoom)
-                                }
-                            }
+                            engine.attachPreviewView(this, lifecycleOwner)
                         }
+                    },
+                    update = { view ->
+                        view.scaleType = PreviewView.ScaleType.FILL_CENTER
+                        view.display?.rotation?.let(engine::updateDisplayRotation)
+                    },
+                    onRelease = engine::detachPreviewView,
+                    modifier = Modifier.fillMaxSize()
                 )
+                focusPoint?.let { point ->
+                    Canvas(Modifier.fillMaxSize()) {
+                        val center = Offset(point.x * size.width, point.y * size.height)
+                        drawCircle(
+                            color = Color.White.copy(alpha = 0.22f),
+                            radius = 34.dp.toPx(),
+                            center = center
+                        )
+                        drawCircle(
+                            color = Color.White,
+                            radius = 27.dp.toPx(),
+                            center = center,
+                            style = Stroke(width = 2.dp.toPx())
+                        )
+                    }
+                }
 
                 Box(
                     modifier = Modifier
@@ -271,6 +281,9 @@ fun CameraViewfinderScreen(
                 CameraTopBar(
                     burstCount = state.burstCount,
                     flashMode = flashMode,
+                    flashAvailable = state.hasFlashUnit,
+                    captureMode = state.captureMode,
+                    isRecording = state.isRecording,
                     onSettings = { settingsOpen = true },
                     onFlash = { flashMode = (flashMode + 1) % 3 },
                     modifier = Modifier.align(Alignment.TopCenter)
@@ -301,15 +314,26 @@ fun CameraViewfinderScreen(
                     .padding(top = 10.dp, bottom = 12.dp)
             ) {
                 CaptureControls(
-                    captureEnabled = !busy && !timerRunning,
+                    captureEnabled = shutterEnabled,
+                    isRecording = state.isRecording,
+                    captureMode = state.captureMode,
                     lastCapture = lastCapture,
                     onSwitchCamera = { vm.switchCamera() },
-                    canSwitchCamera = state.availableCameras.size > 1 && !busy,
-                    onCapture = captureAction,
-                    onOpenLastCapture = onOpenLastCapture
+                    canSwitchCamera = state.cameraReady && state.availableCameras.size > 1 &&
+                        !busy && !state.isRecording,
+                    onCapture = shutterAction,
+                    lastVideoUri = state.lastVideoUri,
+                    videoIsLatest = state.lastVideoUri != null &&
+                        (lastCapture == null || state.lastVideoTimestampMs > lastCapture.timestampMs),
+                    onOpenLastCapture = onOpenLastCapture,
+                    onOpenLastVideo = onOpenLastVideo
                 )
                 Spacer(Modifier.height(12.dp))
-                PhotoModeSelector()
+                PhotoModeSelector(
+                    selectedMode = state.captureMode,
+                    enabled = state.cameraReady && !busy && !state.isRecording,
+                    onModeSelected = { vm.setCaptureMode(it) }
+                )
             }
         }
 
@@ -336,6 +360,9 @@ fun CameraViewfinderScreen(
 private fun CameraTopBar(
     burstCount: Int,
     flashMode: Int,
+    flashAvailable: Boolean,
+    captureMode: CaptureMode,
+    isRecording: Boolean,
     onSettings: () -> Unit,
     onFlash: () -> Unit,
     modifier: Modifier = Modifier
@@ -365,7 +392,11 @@ private fun CameraTopBar(
                 )
                 Spacer(Modifier.width(9.dp))
                 Text(
-                    "%02d ảnh".format(burstCount),
+                    when {
+                        isRecording -> "● REC"
+                        captureMode == CaptureMode.Video -> "Video"
+                        else -> "%02d ảnh".format(burstCount)
+                    },
                     color = Color.White,
                     fontSize = 15.sp,
                     fontWeight = FontWeight.Medium
@@ -376,6 +407,7 @@ private fun CameraTopBar(
         TopCircleButton(
             icon = flashIcon(flashMode),
             contentDescription = "Đèn flash",
+            enabled = flashAvailable,
             onClick = onFlash
         )
     }
@@ -385,10 +417,11 @@ private fun CameraTopBar(
 private fun TopCircleButton(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     contentDescription: String,
+    enabled: Boolean = true,
     onClick: () -> Unit
 ) {
     Surface(
-        modifier = Modifier.size(48.dp).clickable(onClick = onClick),
+        modifier = Modifier.size(48.dp).clickable(enabled = enabled, onClick = onClick),
         shape = CircleShape,
         color = CameraPill.copy(alpha = 0.92f),
         border = androidx.compose.foundation.BorderStroke(1.dp, Color.White.copy(alpha = 0.18f))
@@ -397,7 +430,7 @@ private fun TopCircleButton(
             Icon(
                 icon,
                 contentDescription = contentDescription,
-                tint = Color.White,
+                tint = Color.White.copy(alpha = if (enabled) 1f else 0.4f),
                 modifier = Modifier.size(23.dp)
             )
         }
@@ -483,11 +516,16 @@ private fun ZoomStepButton(label: String, enabled: Boolean, onClick: () -> Unit)
 @Composable
 private fun CaptureControls(
     captureEnabled: Boolean,
+    isRecording: Boolean,
+    captureMode: CaptureMode,
     lastCapture: CaptureResult?,
+    lastVideoUri: String?,
+    videoIsLatest: Boolean,
     onSwitchCamera: () -> Unit,
     canSwitchCamera: Boolean,
     onCapture: () -> Unit,
-    onOpenLastCapture: () -> Unit
+    onOpenLastCapture: () -> Unit,
+    onOpenLastVideo: (String) -> Unit
 ) {
     Row(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 28.dp),
@@ -500,8 +538,19 @@ private fun CaptureControls(
             enabled = canSwitchCamera,
             onClick = onSwitchCamera
         )
-        ShutterButton(enabled = captureEnabled, onClick = onCapture)
-        LastCaptureButton(result = lastCapture, onClick = onOpenLastCapture)
+        ShutterButton(
+            enabled = captureEnabled,
+            isRecording = isRecording,
+            captureMode = captureMode,
+            onClick = onCapture
+        )
+        LastCaptureButton(
+            result = lastCapture,
+            lastVideoUri = lastVideoUri,
+            videoIsLatest = videoIsLatest,
+            onOpenLastCapture = onOpenLastCapture,
+            onOpenLastVideo = onOpenLastVideo
+        )
     }
 }
 
@@ -536,50 +585,91 @@ private fun RoundControlButton(
 }
 
 @Composable
-private fun ShutterButton(enabled: Boolean, onClick: () -> Unit) {
+private fun ShutterButton(
+    enabled: Boolean,
+    isRecording: Boolean,
+    captureMode: CaptureMode,
+    onClick: () -> Unit
+) {
+    val shutterColor = Color(0xFFD8D9DE)
+    val description = when {
+        isRecording -> "Dừng quay video"
+        captureMode == CaptureMode.Video -> "Bắt đầu quay video"
+        else -> "Chụp ảnh"
+    }
     Box(
         modifier = Modifier
             .size(82.dp)
             .border(4.dp, Color.White.copy(alpha = if (enabled) 1f else 0.55f), CircleShape)
             .padding(7.dp)
             .clip(CircleShape)
-            .background(Color(0xFFD8D9DE).copy(alpha = if (enabled) 1f else 0.55f))
+            .background(shutterColor.copy(alpha = if (enabled) 1f else 0.55f))
             .clickable(enabled = enabled, onClick = onClick)
-            .semantics { contentDescription = "Chụp ảnh" }
+            .semantics { contentDescription = description }
     )
 }
 
 @Composable
-private fun LastCaptureButton(result: CaptureResult?, onClick: () -> Unit) {
-    val path = result?.let { captureResult ->
+private fun LastCaptureButton(
+    result: CaptureResult?,
+    lastVideoUri: String?,
+    videoIsLatest: Boolean,
+    onOpenLastCapture: () -> Unit,
+    onOpenLastVideo: (String) -> Unit
+) {
+    val videoUri = lastVideoUri.takeIf { videoIsLatest && !it.isNullOrBlank() }
+    val path = if (videoUri != null) null else result?.let { captureResult ->
         captureResult.sourcePath.takeIf { it.isNotBlank() }
             ?: captureResult.enhancedPath.takeIf { it.isNotBlank() }
     }
-    val thumbnail by produceState<ImageBitmap?>(initialValue = null, key1 = path) {
-        value = if (path == null) null else withContext(Dispatchers.IO) {
-            decodeSmallThumbnail(path)
+    val imageUri = if (videoUri == null) {
+        result?.mediaStoreUri?.takeIf(String::isNotBlank)
+    } else {
+        null
+    }
+    val context = LocalContext.current.applicationContext
+    val thumbnail by produceState<ImageBitmap?>(
+        initialValue = null,
+        key1 = Triple(path, imageUri, videoUri)
+    ) {
+        value = withContext(Dispatchers.IO) {
+            when {
+                videoUri != null -> decodeVideoThumbnail(context, videoUri)
+                else -> path?.let(::decodeSmallThumbnail)
+                    ?: imageUri?.let { decodeMediaStoreThumbnail(context, it) }
+            }
         }
     }
+    val enabled = result != null || videoUri != null
 
     Surface(
         modifier = Modifier
             .size(52.dp)
-            .clickable(enabled = result != null, onClick = onClick)
-            .semantics { contentDescription = "Ảnh vừa chụp" },
+            .clickable(enabled = enabled) {
+                if (videoUri != null) onOpenLastVideo(videoUri) else onOpenLastCapture()
+            }
+            .semantics {
+                contentDescription = if (videoUri != null) "Video vừa quay" else "Ảnh vừa chụp"
+            },
         shape = CircleShape,
         color = CameraPill,
         border = androidx.compose.foundation.BorderStroke(2.dp, Color.White.copy(alpha = 0.9f))
     ) {
         Box(contentAlignment = Alignment.Center) {
-            if (thumbnail != null) {
-                Image(
+            when {
+                thumbnail != null -> Image(
                     bitmap = thumbnail!!,
                     contentDescription = null,
                     modifier = Modifier.fillMaxSize().clip(CircleShape),
                     contentScale = ContentScale.Crop
                 )
-            } else {
-                Icon(
+                videoUri != null -> Icon(
+                    Icons.Filled.Videocam,
+                    contentDescription = null,
+                    tint = Color.White.copy(alpha = 0.9f),
+                    modifier = Modifier.size(24.dp)
+                )
+                else -> Icon(
                     Icons.Filled.Image,
                     contentDescription = null,
                     tint = Color.White.copy(alpha = 0.8f),
@@ -589,6 +679,57 @@ private fun LastCaptureButton(result: CaptureResult?, onClick: () -> Unit) {
         }
     }
 }
+
+private fun decodeMediaStoreThumbnail(context: Context, uriString: String): ImageBitmap? = runCatching {
+    val uri = Uri.parse(uriString)
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    context.contentResolver.openInputStream(uri)?.use { input ->
+        BitmapFactory.decodeStream(input, null, bounds)
+    }
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+    val longestSide = maxOf(bounds.outWidth, bounds.outHeight)
+    var sampleSize = 1
+    while (longestSide / sampleSize > 192) sampleSize *= 2
+    val bitmap = context.contentResolver.openInputStream(uri)?.use { input ->
+        BitmapFactory.decodeStream(
+            input,
+            null,
+            BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        )
+    } ?: return@runCatching null
+    val orientation = context.contentResolver.openInputStream(uri)?.use { input ->
+        android.media.ExifInterface(input).getAttributeInt(
+            android.media.ExifInterface.TAG_ORIENTATION,
+            android.media.ExifInterface.ORIENTATION_NORMAL
+        )
+    } ?: android.media.ExifInterface.ORIENTATION_NORMAL
+    applyExifOrientation(bitmap, orientation).asImageBitmap()
+}.getOrNull()
+
+private fun decodeVideoThumbnail(context: Context, uriString: String): ImageBitmap? = runCatching {
+    val retriever = MediaMetadataRetriever()
+    try {
+        retriever.setDataSource(context, Uri.parse(uriString))
+        val frame = retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            ?: return@runCatching null
+        val longestSide = maxOf(frame.width, frame.height)
+        val scale = minOf(1f, 192f / longestSide)
+        if (scale == 1f) {
+            frame.asImageBitmap()
+        } else {
+            val thumbnail = Bitmap.createScaledBitmap(
+                frame,
+                (frame.width * scale).toInt().coerceAtLeast(1),
+                (frame.height * scale).toInt().coerceAtLeast(1),
+                true
+            )
+            if (thumbnail !== frame) frame.recycle()
+            thumbnail.asImageBitmap()
+        }
+    } finally {
+        retriever.release()
+    }
+}.getOrNull()
 
 private fun decodeSmallThumbnail(path: String): ImageBitmap? = runCatching {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -605,30 +746,18 @@ private fun decodeSmallThumbnail(path: String): ImageBitmap? = runCatching {
                 android.media.ExifInterface.ORIENTATION_NORMAL
             )
         }.getOrDefault(android.media.ExifInterface.ORIENTATION_NORMAL)
-        val rotation = when (orientation) {
-            android.media.ExifInterface.ORIENTATION_ROTATE_90 -> 90f
-            android.media.ExifInterface.ORIENTATION_ROTATE_180 -> 180f
-            android.media.ExifInterface.ORIENTATION_ROTATE_270 -> 270f
-            else -> 0f
-        }
-        val oriented = if (rotation == 0f) bitmap else android.graphics.Bitmap.createBitmap(
-            bitmap,
-            0,
-            0,
-            bitmap.width,
-            bitmap.height,
-            android.graphics.Matrix().apply { postRotate(rotation) },
-            true
-        )
-        if (oriented !== bitmap) bitmap.recycle()
-        oriented.asImageBitmap()
+        applyExifOrientation(bitmap, orientation).asImageBitmap()
     } else {
         null
     }
 }.getOrNull()
 
 @Composable
-private fun PhotoModeSelector() {
+private fun PhotoModeSelector(
+    selectedMode: CaptureMode,
+    enabled: Boolean,
+    onModeSelected: (CaptureMode) -> Unit
+) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -639,9 +768,20 @@ private fun PhotoModeSelector() {
     ) {
         ModeLabel("Chân dung", selected = false)
         Spacer(Modifier.width(18.dp))
-        ModeLabel("Ảnh", selected = true)
+        ModeLabel(
+            "Ảnh",
+            selected = selectedMode == CaptureMode.Photo,
+            enabled = enabled,
+            onClick = { onModeSelected(CaptureMode.Photo) }
+        )
         Spacer(Modifier.width(18.dp))
-        ModeLabel("Video", selected = false, icon = Icons.Filled.Videocam)
+        ModeLabel(
+            "Video",
+            selected = selectedMode == CaptureMode.Video,
+            icon = Icons.Filled.Videocam,
+            enabled = enabled,
+            onClick = { onModeSelected(CaptureMode.Video) }
+        )
         Spacer(Modifier.width(18.dp))
         ModeLabel("Thêm", selected = false)
     }
@@ -651,9 +791,12 @@ private fun PhotoModeSelector() {
 private fun ModeLabel(
     label: String,
     selected: Boolean,
-    icon: androidx.compose.ui.graphics.vector.ImageVector? = null
+    icon: androidx.compose.ui.graphics.vector.ImageVector? = null,
+    enabled: Boolean = false,
+    onClick: (() -> Unit)? = null
 ) {
     Surface(
+        modifier = Modifier.clickable(enabled = enabled && onClick != null) { onClick?.invoke() },
         shape = CircleShape,
         color = if (selected) Color.White else Color.Transparent
     ) {
@@ -735,13 +878,13 @@ private fun CameraSettingsDialog(
                 }
                 SettingRow(
                     title = "Đèn flash",
-                    subtitle = flashLabel(flashMode),
+                    subtitle = if (state.hasFlashUnit) flashLabel(flashMode) else "Không có đèn flash",
                     icon = flashIcon(flashMode)
                 ) {
                     Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                        FlashOption(0, flashMode, Icons.Filled.FlashOff, "Tắt") { onFlashModeChanged(0) }
-                        FlashOption(1, flashMode, Icons.Filled.FlashAuto, "Tự động") { onFlashModeChanged(1) }
-                        FlashOption(2, flashMode, Icons.Filled.FlashOn, "Bật") { onFlashModeChanged(2) }
+                        FlashOption(0, flashMode, Icons.Filled.FlashOff, "Tắt", state.hasFlashUnit) { onFlashModeChanged(0) }
+                        FlashOption(1, flashMode, Icons.Filled.FlashAuto, "Tự động", state.hasFlashUnit) { onFlashModeChanged(1) }
+                        FlashOption(2, flashMode, Icons.Filled.FlashOn, "Bật", state.hasFlashUnit) { onFlashModeChanged(2) }
                     }
                 }
                 SettingRow(
@@ -825,10 +968,11 @@ private fun FlashOption(
     selected: Int,
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     description: String,
+    enabled: Boolean,
     onClick: () -> Unit
 ) {
     Surface(
-        modifier = Modifier.size(38.dp).clickable(onClick = onClick),
+        modifier = Modifier.size(38.dp).clickable(enabled = enabled, onClick = onClick),
         shape = CircleShape,
         color = if (value == selected) Color.White else SettingsChip
     ) {
@@ -836,7 +980,8 @@ private fun FlashOption(
             Icon(
                 icon,
                 contentDescription = description,
-                tint = if (value == selected) Color(0xFF1E2025) else Color.White,
+                tint = (if (value == selected) Color(0xFF1E2025) else Color.White)
+                    .copy(alpha = if (enabled) 1f else 0.4f),
                 modifier = Modifier.size(20.dp)
             )
         }
@@ -871,7 +1016,7 @@ private fun TimerOption(
 
 @Composable
 private fun ProcessingBanner(state: CameraUiState) {
-    val label = when (state.processingState) {
+    val label = if (state.isRecording) "Đang quay video…" else when (state.processingState) {
         ProcessingState.Idle -> state.lastError
         ProcessingState.CapturingBurst -> "Đang chụp…"
         ProcessingState.AligningAndMerging -> "Đang ghép ảnh…"
@@ -1020,63 +1165,6 @@ private fun BurstStrip(state: CameraUiState, vm: CameraViewModel) {
             }
         }
     }
-}
-
-private fun configurePreviewTransform(
-    textureView: android.view.TextureView,
-    previewSize: com.magiccam.domain.Size,
-    sensorOrientation: Int,
-    lensFacing: Int
-) {
-    val viewWidth = textureView.width.toFloat()
-    val viewHeight = textureView.height.toFloat()
-    if (viewWidth <= 0f || viewHeight <= 0f || previewSize.width <= 0 || previewSize.height <= 0) {
-        return
-    }
-
-    val displayDegrees = when (textureView.display?.rotation ?: android.view.Surface.ROTATION_0) {
-        android.view.Surface.ROTATION_90 -> 90
-        android.view.Surface.ROTATION_180 -> 180
-        android.view.Surface.ROTATION_270 -> 270
-        else -> 0
-    }
-    val rotationDegrees = if (lensFacing == CameraCharacteristics.LENS_FACING_FRONT) {
-        (sensorOrientation + displayDegrees) % 360
-    } else {
-        (sensorOrientation - displayDegrees + 360) % 360
-    }
-    val radians = Math.toRadians(rotationDegrees.toDouble())
-    val cosTheta = cos(radians)
-    val sinTheta = sin(radians)
-    val sourceWidth = previewSize.width.toDouble()
-    val sourceHeight = previewSize.height.toDouble()
-    val rotatedWidth = abs(cosTheta) * sourceWidth + abs(sinTheta) * sourceHeight
-    val rotatedHeight = abs(sinTheta) * sourceWidth + abs(cosTheta) * sourceHeight
-    val scale = max(viewWidth.toDouble() / rotatedWidth, viewHeight.toDouble() / rotatedHeight)
-    // TextureView lays the buffer into its local view bounds before applying
-    // this matrix. Undo that initial non-uniform stretch, then apply the
-    // source-to-view rotation/center-crop transform in view coordinates.
-    val sourceToViewX = sourceWidth / viewWidth
-    val sourceToViewY = sourceHeight / viewHeight
-    val a = (cosTheta * scale * sourceToViewX).toFloat()
-    val b = (sinTheta * scale * sourceToViewX).toFloat()
-    val c = (-sinTheta * scale * sourceToViewY).toFloat()
-    val d = (cosTheta * scale * sourceToViewY).toFloat()
-    val viewCenterX = viewWidth / 2f
-    val viewCenterY = viewHeight / 2f
-    val translateX = viewCenterX - a * viewCenterX - c * viewCenterY
-    val translateY = viewCenterY - b * viewCenterX - d * viewCenterY
-
-    val matrix = android.graphics.Matrix().apply {
-        setValues(
-            floatArrayOf(
-                a, c, translateX,
-                b, d, translateY,
-                0f, 0f, 1f
-            )
-        )
-    }
-    textureView.setTransform(matrix)
 }
 
 private fun flashIcon(mode: Int) = when (mode) {

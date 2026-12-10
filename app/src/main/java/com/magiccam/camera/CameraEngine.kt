@@ -1,579 +1,643 @@
 package com.magiccam.camera
 
-import android.graphics.ImageFormat
-import android.graphics.SurfaceTexture
-import android.os.Build
-import android.os.Handler
-import android.os.HandlerThread
-import android.hardware.camera2.CameraCaptureSession
-import android.hardware.camera2.CameraCharacteristics
-import android.hardware.camera2.CameraDevice
-import android.hardware.camera2.CameraManager
+import android.content.ContentValues
+import android.content.Context
 import android.hardware.camera2.CaptureRequest
-import android.hardware.camera2.params.OutputConfiguration
-import android.hardware.camera2.params.SessionConfiguration
-import android.media.Image
-import android.media.ImageReader
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.os.Looper
+import android.provider.MediaStore
 import android.util.Log
 import android.view.Surface
+import androidx.camera.camera2.interop.Camera2CameraControl
+import androidx.camera.camera2.interop.CaptureRequestOptions
+import androidx.camera.camera2.interop.ExperimentalCamera2Interop
+import androidx.camera.core.AspectRatio
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.Camera
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageCaptureException
+import androidx.camera.core.ImageProxy
+import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.UseCase
+import androidx.camera.core.ZoomState
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.video.FallbackStrategy
+import androidx.camera.video.MediaStoreOutputOptions
+import androidx.camera.video.Quality
+import androidx.camera.video.QualitySelector
+import androidx.camera.video.Recorder
+import androidx.camera.video.Recording
+import androidx.camera.video.VideoCapture
+import androidx.camera.video.VideoRecordEvent
+import androidx.camera.view.PreviewView
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.Observer
 import com.magiccam.domain.CameraDescriptor
 import com.magiccam.domain.CameraUiState
+import com.magiccam.domain.CaptureMode
 import com.magiccam.domain.CaptureResult
 import com.magiccam.domain.FocusMode
 import com.magiccam.domain.ProcessingState
-import com.magiccam.domain.Size
 import com.magiccam.native.BurstFrame
 import com.magiccam.native.NativeBridge
 import com.magiccam.native.SuperResResult
-import java.util.concurrent.CountDownLatch
+import com.magiccam.util.exifRotationDegrees
+import java.io.File
+import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.util.concurrent.Executor
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import kotlin.math.roundToInt
 
+private const val TAG = "MagicCam/CameraX"
 private const val FLASH_OFF = 0
 private const val FLASH_AUTO = 1
 private const val FLASH_ON = 2
-
-/** Adapts a Handler to the Executor parameter Camera2 asks for. */
-private class HandlerExecutor(private val handler: Handler) : java.util.concurrent.Executor {
-    override fun execute(command: Runnable) { handler.post(command) }
-}
+private const val BURST_FRAME_TIMEOUT_MS = 7_000L
 
 /**
- * Wraps Camera2 API directly (no CameraX). Owns the [CameraDevice],
- * [android.hardware.camera2.CameraCaptureSession] and the burst [ImageReader].
- *
- * Thread model: all public methods must be called from the Android UI thread
- * (main). Camera callbacks arrive on the engine's dedicated camera executor.
+ * CameraX camera controller and post-capture native pipeline coordinator.
+ * Preview and capture use cases are bound to the Activity lifecycle; all
+ * CameraX controls are applied on the main executor.
  */
-open class CameraEngine(
-    private val appContext: android.content.Context?
-) {
-    private val TAG = "MagicCam/Engine"
-
-    // Camera2 takes a Handler for repeating requests and image listeners;
-    // executors are only accepted by openCamera/createCaptureSession.
-    // Lazy: constructing the engine (e.g. from a test or a preview) must not
-    // spawn a thread that is never used and never quit.
-    @Volatile private var cameraStarted = false
-    private val cameraThread by lazy {
-        cameraStarted = true
-        HandlerThread("MagicCam-Camera").apply { start() }
+open class CameraEngine(appContext: Context?) {
+    private val context: Context? = appContext?.applicationContext
+    private val mainExecutor: Executor? by lazy {
+        context?.let { ContextCompat.getMainExecutor(it) }
     }
-    private val cameraHandler by lazy { Handler(cameraThread.looper) }
-
-    private val cameraManager: CameraManager? =
-        appContext?.getSystemService(android.content.Context.CAMERA_SERVICE)
-                as? CameraManager
-
-    private var cameraDevice: CameraDevice? = null
-    private var session: CameraCaptureSession? = null
-    private var imageReader: ImageReader? = null
-    private var previewSurface: Surface? = null
-    private var previewTexture: SurfaceTexture? = null
-    private var previewViewWidth = 0
-    private var previewViewHeight = 0
-    @Volatile private var previewDisplayRotation = android.view.Surface.ROTATION_0
-    private var openingCameraId: String? = null
-
-    private var characteristics: CameraCharacteristics? = null
-    @Volatile private var flashMode = FLASH_OFF
-    @Volatile private var nightModeEnabled = false
+    private val analysisExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "ZoomForge-ImageAnalysis")
+    }
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private val _ui = MutableStateFlow(CameraUiState())
     val ui: StateFlow<CameraUiState> = _ui.asStateFlow()
 
-    private val scopeJob = Job()
-    private val scope = CoroutineScope(Dispatchers.Main + scopeJob)
+    private var cameraProvider: ProcessCameraProvider? = null
+    private var providerRequestStarted = false
+    private var previewView: PreviewView? = null
+    private var lifecycleOwner: LifecycleOwner? = null
+    private var foregroundActive = false
+    private var boundCamera: Camera? = null
+    private var boundPreview: Preview? = null
+    private var imageCapture: ImageCapture? = null
+    private var imageAnalysis: ImageAnalysis? = null
+    private var videoCapture: VideoCapture<Recorder>? = null
+    private var boundLensFacing = CameraSelector.LENS_FACING_BACK
+    private var boundMode: CaptureMode? = null
+    private var selectedLensFacing = CameraSelector.LENS_FACING_BACK
+    private var targetRotation = Surface.ROTATION_0
+    private var physicalOrientationKnown = false
+    private var zoomObserver: Observer<ZoomState>? = null
+    private var recording: Recording? = null
+    private var pendingVideoStart = false
+    private var flashMode = FLASH_OFF
+    private var nightModeEnabled = false
+    @Volatile private var activeBurst: BurstCollector? = null
 
-    /** True once NativeBridge.initSuperRes() has succeeded. */
-    @Volatile private var srInitialized = false
+    /** Publish a permission, provider, or capture error to the viewfinder. */
+    fun reportError(message: String) {
+        Log.w(TAG, message)
+        _ui.update { it.copy(lastError = message) }
+    }
 
-    /** Surface a non-fatal problem (e.g. a denied permission) to the HUD. */
-    fun reportError(message: String) = _ui.update { it.copy(lastError = message) }
-
-    // ---- discovery --------------------------------------------------------
+    /** CameraX provider discovery is asynchronous and safe to call repeatedly. */
     open fun discoverCameras() {
-        // Checked before posting: with no CameraManager (no context, JVM test)
-        // there is nothing to discover and no reason to start the camera
-        // thread at all.
-        val manager = cameraManager ?: return
-        cameraHandler.post {
-            try {
-                val ids = manager.cameraIdList
-                val list = ids.map { id ->
-                    val c = manager.getCameraCharacteristics(id)
-                    characteristics = c
-                    val facing = c.get(CameraCharacteristics.LENS_FACING)
-                        ?: CameraCharacteristics.LENS_FACING_BACK
-                    val maxZoom = zoomMaxOf(c)
-                    CameraDescriptor(
-                        id = id,
-                        lensFacing = facing,
-                        logicalGroupIds = emptyList(),
-                        hasPhysicalLens = false,
-                        zoomRatioMax = maxZoom
-                    )
+        ensureProvider()
+    }
+
+    /** Called by the Compose AndroidView when its PreviewView is created. */
+    fun attachPreviewView(view: PreviewView, owner: LifecycleOwner) {
+        if (previewView !== view || lifecycleOwner !== owner) {
+            unbindUseCases()
+            previewView = view
+            lifecycleOwner = owner
+        }
+        view.scaleType = PreviewView.ScaleType.FILL_CENTER
+        if (!physicalOrientationKnown) {
+            targetRotation = view.display?.rotation ?: Surface.ROTATION_0
+        }
+        ensureProvider()
+        bindWhenReady()
+    }
+
+    fun detachPreviewView(view: PreviewView) {
+        if (previewView !== view) return
+        stopVideo()
+        unbindUseCases()
+        previewView = null
+        lifecycleOwner = null
+    }
+
+    /** Rebind after the Activity returns to the foreground. */
+    fun resume() {
+        foregroundActive = true
+        ensureProvider()
+        bindWhenReady()
+    }
+
+    /** Use the PreviewView display rotation until the physical sensor reports. */
+    fun updateDisplayRotation(rotation: Int) {
+        if (!physicalOrientationKnown) applyTargetRotation(rotation)
+    }
+
+    /** Converts physical device orientation into CameraX surface rotation. */
+    fun updateDeviceOrientation(orientationDegrees: Int) {
+        if (orientationDegrees < 0) return
+        physicalOrientationKnown = true
+        val rotation = when (orientationDegrees) {
+            in 45..134 -> Surface.ROTATION_270
+            in 135..224 -> Surface.ROTATION_180
+            in 225..314 -> Surface.ROTATION_90
+            else -> Surface.ROTATION_0
+        }
+        applyTargetRotation(rotation)
+    }
+
+    private fun applyTargetRotation(rotation: Int) {
+        if (targetRotation == rotation) return
+        targetRotation = rotation
+        boundPreview?.targetRotation = rotation
+        imageCapture?.targetRotation = rotation
+        imageAnalysis?.targetRotation = rotation
+        videoCapture?.targetRotation = rotation
+    }
+
+    private fun ensureProvider() {
+        val ctx = context ?: return
+        val executor = mainExecutor ?: return
+        val existing = cameraProvider
+        if (existing != null) {
+            refreshAvailableCameras(existing)
+            bindWhenReady()
+            return
+        }
+        if (providerRequestStarted) return
+        providerRequestStarted = true
+        try {
+            val future = ProcessCameraProvider.getInstance(ctx)
+            future.addListener({
+                try {
+                    cameraProvider = future.get()
+                    refreshAvailableCameras(cameraProvider!!)
+                    bindWhenReady()
+                } catch (error: Exception) {
+                    providerRequestStarted = false
+                    Log.e(TAG, "CameraX provider initialization failed", error)
+                    reportError("Camera service unavailable: ${error.message ?: "unknown error"}")
                 }
-                // cameraIdList() is sorted with the rear logical camera
-                // first on every device we target; open it as soon as it is
-                // known so the viewfinder is live without an extra tap.
-                val default = list.firstOrNull { it.id == _ui.value.selectedCameraId }
-                    ?: list.firstOrNull {
-                        it.lensFacing == CameraCharacteristics.LENS_FACING_BACK
-                    }
-                    ?: list.firstOrNull()
-                _ui.update { it.copy(availableCameras = list) }
-                if (default != null && cameraDevice == null && openingCameraId == null) {
-                    openCameraOnCameraThread(default.id)
+            }, executor)
+        } catch (error: Exception) {
+            providerRequestStarted = false
+            Log.e(TAG, "Unable to request CameraX provider", error)
+            reportError("Camera service unavailable: ${error.message ?: "unknown error"}")
+        }
+    }
+
+    private fun refreshAvailableCameras(provider: ProcessCameraProvider) {
+        try {
+            val cameras = buildList {
+                if (provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA)) {
+                    add(cameraDescriptor(CameraSelector.LENS_FACING_BACK, "back"))
                 }
-            } catch (e: Exception) {
-                _ui.update { it.copy(lastError = "Discovery failed: ${e.message}") }
+                if (provider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA)) {
+                    add(cameraDescriptor(CameraSelector.LENS_FACING_FRONT, "front"))
+                }
+            }
+            if (cameras.isEmpty()) {
+                _ui.update {
+                    it.copy(availableCameras = emptyList(), cameraReady = false,
+                        lastError = "No usable camera was found")
+                }
+                Log.e(TAG, "CameraX reports no back or front camera")
+                return
+            }
+            val current = cameras.firstOrNull { it.id == _ui.value.selectedCameraId }
+                ?: cameras.firstOrNull { it.lensFacing == CameraSelector.LENS_FACING_BACK }
+                ?: cameras.first()
+            selectedLensFacing = current.lensFacing
+            _ui.update {
+                it.copy(
+                    availableCameras = cameras,
+                    selectedCameraId = current.id,
+                    lastError = null
+                )
+            }
+        } catch (error: Exception) {
+            Log.e(TAG, "Camera discovery failed", error)
+            _ui.update {
+                it.copy(availableCameras = emptyList(), cameraReady = false,
+                    lastError = "Camera discovery failed: ${error.message ?: "unknown error"}")
             }
         }
     }
 
-    // ---- lifecycle --------------------------------------------------------
-    /**
-     * Wired from the TextureView's SurfaceTextureListener. Also usable with
-     * any Preview surface (SurfaceView, MediaCodec input).
-     */
-    /** The engine takes ownership of [surface] until it is replaced. */
-    fun attachSurface(
-        surface: Surface,
-        texture: SurfaceTexture? = null,
-        viewWidth: Int = 0,
-        viewHeight: Int = 0,
-        displayRotation: Int = android.view.Surface.ROTATION_0
+    private fun cameraDescriptor(lensFacing: Int, id: String) = CameraDescriptor(
+        id = id,
+        lensFacing = lensFacing
+    )
+
+    private fun bindWhenReady() {
+        if (!foregroundActive || cameraProvider == null || previewView == null) return
+        val owner = lifecycleOwner ?: return
+        if (!owner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
+        bindCamera()
+    }
+
+    private fun bindCamera() {
+        val provider = cameraProvider ?: return
+        val view = previewView ?: return
+        val owner = lifecycleOwner ?: return
+        if (!foregroundActive || !owner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return
+        if (boundCamera != null && boundLensFacing == selectedLensFacing &&
+            boundMode == _ui.value.captureMode
+        ) return
+
+        unbindUseCases()
+        val selector = selectorFor(selectedLensFacing)
+        try {
+            if (!provider.hasCamera(selector)) {
+                throw IllegalStateException("Requested camera is not available")
+            }
+            if (!physicalOrientationKnown) {
+                targetRotation = view.display?.rotation ?: Surface.ROTATION_0
+            }
+            val aspectStrategy = when (_ui.value.captureMode) {
+                CaptureMode.Photo -> AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY
+                CaptureMode.Video -> AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY
+            }
+            val selectorResolution = ResolutionSelector.Builder()
+                .setAspectRatioStrategy(aspectStrategy)
+                .build()
+            val preview = Preview.Builder()
+                .setResolutionSelector(selectorResolution)
+                .setTargetRotation(targetRotation)
+                .build()
+                .also { it.setSurfaceProvider(view.surfaceProvider) }
+
+            val useCases = mutableListOf<UseCase>(preview)
+            var newImageCapture: ImageCapture? = null
+            var newImageAnalysis: ImageAnalysis? = null
+            var newVideoCapture: VideoCapture<Recorder>? = null
+
+            if (_ui.value.captureMode == CaptureMode.Photo) {
+                val stillCapture = ImageCapture.Builder()
+                    .setResolutionSelector(selectorResolution)
+                    .setTargetRotation(targetRotation)
+                    .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                    .setFlashMode(cameraXFlashMode(flashMode))
+                    .build()
+                newImageCapture = stillCapture
+                useCases += stillCapture
+
+                val analysis = ImageAnalysis.Builder()
+                    .setResolutionSelector(selectorResolution)
+                    .setTargetRotation(targetRotation)
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .build()
+                newImageAnalysis = analysis
+                useCases += analysis
+            } else {
+                val recorder = Recorder.Builder()
+                    .setQualitySelector(
+                        QualitySelector.fromOrderedList(
+                            listOf(Quality.FHD, Quality.HD, Quality.SD),
+                            FallbackStrategy.lowerQualityOrHigherThan(Quality.SD)
+                        )
+                    )
+                    .setAspectRatio(AspectRatio.RATIO_16_9)
+                    .build()
+                val videoUseCase = VideoCapture.withOutput(recorder).also {
+                    it.targetRotation = targetRotation
+                }
+                newVideoCapture = videoUseCase
+                useCases += videoUseCase
+            }
+
+            try {
+                val camera = provider.bindToLifecycle(owner, selector, *useCases.toTypedArray())
+                completeBinding(camera, preview, newImageCapture, newImageAnalysis, newVideoCapture)
+            } catch (primaryError: Exception) {
+                if (_ui.value.captureMode != CaptureMode.Photo || newImageAnalysis == null) {
+                    throw primaryError
+                }
+                // Some legacy cameras cannot stream Preview + ImageCapture + Analysis
+                // simultaneously. Keep normal photos available and degrade burst
+                // processing gracefully on those devices.
+                Log.w(TAG, "ImageAnalysis stream combination rejected; retrying without it", primaryError)
+                runCatching { provider.unbindAll() }
+                newImageAnalysis.clearAnalyzer()
+                val camera = provider.bindToLifecycle(
+                    owner,
+                    selector,
+                    preview,
+                    newImageCapture ?: throw primaryError
+                )
+                completeBinding(camera, preview, newImageCapture, null, null)
+            }
+        } catch (error: SecurityException) {
+            Log.e(TAG, "Camera permission denied while binding", error)
+            _ui.update { it.copy(cameraReady = false, lastError = "Camera permission denied") }
+        } catch (error: Exception) {
+            Log.e(TAG, "CameraX bind failed", error)
+            _ui.update {
+                it.copy(cameraReady = false,
+                    lastError = "Camera unavailable: ${error.message ?: "unable to bind use cases"}")
+            }
+        }
+    }
+
+    private fun completeBinding(
+        camera: Camera,
+        preview: Preview,
+        newImageCapture: ImageCapture?,
+        newImageAnalysis: ImageAnalysis?,
+        newVideoCapture: VideoCapture<Recorder>?
     ) {
-        cameraHandler.post {
-            if (viewWidth > 0) previewViewWidth = viewWidth
-            if (viewHeight > 0) previewViewHeight = viewHeight
-            previewDisplayRotation = displayRotation
-            if (previewSurface === surface) return@post
-            val oldSurface = previewSurface
-            try { session?.close() } catch (_: Exception) {}
-            session = null
-            previewSurface = surface
-            previewTexture = texture
-            try { oldSurface?.release() } catch (_: Exception) {}
-            createSession()
+        boundCamera = camera
+        boundPreview = preview
+        imageCapture = newImageCapture
+        imageAnalysis = newImageAnalysis
+        videoCapture = newVideoCapture
+        boundLensFacing = selectedLensFacing
+        boundMode = _ui.value.captureMode
+        val owner = lifecycleOwner
+        if (newImageAnalysis != null) {
+            newImageAnalysis.setAnalyzer(analysisExecutor, ::onImageProxy)
+        }
+        if (owner != null) {
+            val observer = Observer<ZoomState> { zoom ->
+                if (zoom != null && boundCamera === camera) {
+                    _ui.update {
+                        it.copy(
+                            zoomRatio = zoom.zoomRatio,
+                            zoomMin = zoom.minZoomRatio,
+                            zoomMax = zoom.maxZoomRatio
+                        )
+                    }
+                }
+            }
+            zoomObserver = observer
+            camera.cameraInfo.zoomState.observe(owner, observer)
+        }
+        val hasFlash = runCatching { camera.cameraInfo.hasFlashUnit() }.getOrDefault(false)
+        _ui.update {
+            it.copy(
+                selectedCameraId = if (selectedLensFacing == CameraSelector.LENS_FACING_FRONT) "front" else "back",
+                cameraReady = true,
+                hasFlashUnit = hasFlash,
+                zoomRatio = camera.cameraInfo.zoomState.value?.zoomRatio ?: 1.0f,
+                zoomMin = camera.cameraInfo.zoomState.value?.minZoomRatio ?: 1.0f,
+                zoomMax = camera.cameraInfo.zoomState.value?.maxZoomRatio ?: 1.0f,
+                lastError = null
+            )
+        }
+        applyCameraSettings()
+        applyFlashMode()
+        applyExposureCompensation()
+        Log.i(TAG, "Bound ${_ui.value.captureMode} use cases to ${_ui.value.selectedCameraId} camera")
+        if (pendingVideoStart && _ui.value.captureMode == CaptureMode.Video) {
+            pendingVideoStart = false
+            startVideo()
         }
     }
 
-    /** Updates display geometry used for preview framing and saved-photo orientation. */
-    fun updatePreviewViewport(width: Int, height: Int, displayRotation: Int) {
-        if (width <= 0 || height <= 0) return
-        cameraHandler.post {
-            previewViewWidth = width
-            previewViewHeight = height
-            previewDisplayRotation = displayRotation
-        }
-    }
+    private fun selectorFor(lensFacing: Int): CameraSelector = CameraSelector.Builder()
+        .requireLensFacing(lensFacing)
+        .build()
 
-    /**
-     * Drops the preview surface; the session is rebuilt on the next attach.
-     * Surface and session ownership stay on the camera thread.
-     */
-    fun detachSurface() {
-        cameraHandler.post {
-            val old = previewSurface ?: return@post
-            previewSurface = null
-            previewTexture = null
-            try { session?.close() } catch (_: Exception) {}
-            session = null
-            try { old.release() } catch (_: Exception) {}
+    private fun unbindUseCases() {
+        imageAnalysis?.clearAnalyzer()
+        val oldCamera = boundCamera
+        zoomObserver?.let { observer ->
+            runCatching { oldCamera?.cameraInfo?.zoomState?.removeObserver(observer) }
         }
+        zoomObserver = null
+        if (oldCamera != null && runCatching { oldCamera.cameraInfo.hasFlashUnit() }.getOrDefault(false)) {
+            runCatching { oldCamera.cameraControl.enableTorch(false) }
+        }
+        runCatching { cameraProvider?.unbindAll() }
+        boundCamera = null
+        boundPreview = null
+        imageCapture = null
+        imageAnalysis = null
+        videoCapture = null
+        boundMode = null
+        _ui.update { it.copy(cameraReady = false, hasFlashUnit = false) }
     }
 
     open fun openCamera(cameraId: String) {
-        cameraHandler.post { openCameraOnCameraThread(cameraId) }
-    }
-
-    /** Switches to the next discovered lens, closing camera-owned resources first. */
-    open fun switchCamera() {
-        cameraHandler.post {
-            val currentState = _ui.value
-            if (currentState.processingState == ProcessingState.CapturingBurst ||
-                currentState.processingState == ProcessingState.AligningAndMerging ||
-                currentState.processingState == ProcessingState.EnhancingAI) {
-                return@post
-            }
-            val cameras = currentState.availableCameras
-            if (cameras.size < 2) return@post
-            val currentIndex = cameras.indexOfFirst { it.id == currentState.selectedCameraId }
-            val nextCamera = cameras[(currentIndex + 1).mod(cameras.size)]
-            if (cameraDevice?.id == nextCamera.id || openingCameraId == nextCamera.id) return@post
-
-            val oldSession = session
-            val oldDevice = cameraDevice
-            session = null
-            cameraDevice = null
-            openingCameraId = null
-            try { oldSession?.close() } catch (_: Exception) {}
-            try { oldDevice?.close() } catch (_: Exception) {}
-            try { imageReader?.close() } catch (_: Exception) {}
-            imageReader = null
-            openCameraOnCameraThread(nextCamera.id)
+        if (_ui.value.isRecording || recording != null || isProcessing()) return
+        val facing = when (cameraId) {
+            "front" -> CameraSelector.LENS_FACING_FRONT
+            "back" -> CameraSelector.LENS_FACING_BACK
+            else -> return
         }
-    }
-
-    /** Camera-thread only. Guards concurrent discovery/resume calls. */
-    private fun openCameraOnCameraThread(cameraId: String) {
-        if (cameraDevice != null || openingCameraId != null) return
-        val manager = cameraManager ?: run {
-            _ui.update { it.copy(lastError = "CameraManager unavailable") }
+        if (_ui.value.availableCameras.none { it.lensFacing == facing }) {
+            reportError("Requested camera is not available")
             return
         }
-        openingCameraId = cameraId
-        try {
-            characteristics = manager.getCameraCharacteristics(cameraId)
-            val callback = object : CameraDevice.StateCallback() {
-                override fun onOpened(device: CameraDevice) {
-                    if (openingCameraId != cameraId) {
-                        device.close()
-                        return
-                    }
-                    openingCameraId = null
-                    cameraDevice = device
-                    _ui.update {
-                        it.copy(
-                            selectedCameraId = cameraId,
-                            zoomMin = getZoomMin(),
-                            zoomMax = getZoomMax(),
-                            zoomRatio = 1.0f.coerceIn(getZoomMin(), getZoomMax()),
-                            sensorOrientation = characteristics?.get(
-                                CameraCharacteristics.SENSOR_ORIENTATION
-                            ) ?: 90,
-                            lastError = null
-                        )
-                    }
-                    createSession()
-                }
-
-                override fun onDisconnected(device: CameraDevice) {
-                    device.close()
-                    if (cameraDevice === device) cameraDevice = null
-                    if (openingCameraId == cameraId) openingCameraId = null
-                    _ui.update { it.copy(lastError = "Camera disconnected") }
-                }
-
-                override fun onError(device: CameraDevice, error: Int) {
-                    device.close()
-                    if (cameraDevice === device) cameraDevice = null
-                    if (openingCameraId == cameraId) openingCameraId = null
-                    _ui.update { it.copy(lastError = "Camera error: $error") }
-                }
-            }
-            if (Build.VERSION.SDK_INT >= 28) {
-                manager.openCamera(cameraId, HandlerExecutor(cameraHandler), callback)
-            } else {
-                @Suppress("DEPRECATION")
-                manager.openCamera(cameraId, callback, cameraHandler)
-            }
-        } catch (error: SecurityException) {
-            openingCameraId = null
-            _ui.update { it.copy(lastError = "Camera permission denied: ${error.message}") }
-        } catch (error: Exception) {
-            openingCameraId = null
-            _ui.update { it.copy(lastError = "Open camera failed: ${error.message}") }
-        }
+        selectedLensFacing = facing
+        _ui.update { it.copy(selectedCameraId = cameraId) }
+        bindCamera()
     }
 
-    /** Pick a supported SurfaceTexture stream that matches the visible viewfinder. */
-    private fun choosePreviewSize(): android.util.Size {
-        val supported = characteristics
-            ?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-            ?.getOutputSizes(SurfaceTexture::class.java)
-            ?.filter { it.width > 0 && it.height > 0 }
-            .orEmpty()
-        if (supported.isEmpty()) return chooseCaptureSize()
-
-        val viewWidth = previewViewWidth.takeIf { it > 0 } ?: 1080
-        val viewHeight = previewViewHeight.takeIf { it > 0 } ?: 1920
-        val rotated = cameraRelativeRotation() % 180 != 0
-        val targetRatio = if (rotated) {
-            viewHeight.toDouble() / viewWidth
-        } else {
-            viewWidth.toDouble() / viewHeight
-        }
-        val requiredWidth = if (rotated) viewHeight else viewWidth
-        val requiredHeight = if (rotated) viewWidth else viewHeight
-        val targetPixels = 1920L * 1080L
-        val aspectMatched = supported.filter {
-            kotlin.math.abs(it.width.toDouble() / it.height - targetRatio) < 0.1
-        }
-        val candidates = aspectMatched.ifEmpty { supported }
-        val largeEnough = candidates.filter {
-            it.width >= requiredWidth && it.height >= requiredHeight
-        }.ifEmpty { candidates }
-        return largeEnough.minWithOrNull(
-            compareBy<android.util.Size> {
-                kotlin.math.abs(it.width.toDouble() / it.height - targetRatio)
-            }.thenBy {
-                kotlin.math.abs(it.width.toLong() * it.height - targetPixels)
-            }
-        ) ?: android.util.Size(1920, 1080)
+    open fun switchCamera() {
+        if (_ui.value.isRecording || recording != null || isProcessing()) return
+        val available = _ui.value.availableCameras
+        if (available.size < 2) return
+        val next = available.firstOrNull { it.lensFacing != selectedLensFacing } ?: return
+        selectedLensFacing = next.lensFacing
+        _ui.update { it.copy(selectedCameraId = next.id) }
+        bindCamera()
     }
 
-    /** Choose a YUV stream with the preview aspect and a resolution near 1080p. */
-    private fun chooseCaptureSize(targetRatio: Double = 16.0 / 9.0): android.util.Size {
-        val supported = characteristics
-            ?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-            ?.getOutputSizes(ImageFormat.YUV_420_888)
-            ?.filter { it.width > 0 && it.height > 0 && it.width % 2 == 0 && it.height % 2 == 0 }
-            .orEmpty()
-        val targetPixels = 1920L * 1080L
-        return supported.minWithOrNull(
-            compareBy<android.util.Size> {
-                kotlin.math.abs(it.width.toDouble() / it.height - targetRatio)
-            }.thenBy {
-                kotlin.math.abs(it.width.toLong() * it.height - targetPixels)
-            }
-        ) ?: android.util.Size(1920, 1080)
+    fun setCaptureMode(mode: CaptureMode) {
+        if (_ui.value.isRecording || recording != null || isProcessing() || _ui.value.captureMode == mode) return
+        if (mode != CaptureMode.Video) pendingVideoStart = false
+        _ui.update { it.copy(captureMode = mode, processingState = ProcessingState.Idle, lastError = null) }
+        bindCamera()
     }
 
-    /** Camera-thread only. */
-    private fun createSession() {
-        val device = cameraDevice ?: return
-        val surface = previewSurface ?: return
-        if (session != null) return          // already configured for this device
-        try {
-            val previewSize = choosePreviewSize()
-            val captureSize = chooseCaptureSize(
-                previewSize.width.toDouble() / previewSize.height
-            )
-            previewTexture?.setDefaultBufferSize(previewSize.width, previewSize.height)
-            _ui.update {
-                it.copy(previewSize = Size(previewSize.width, previewSize.height))
-            }
-            // ImageReader for burst YUV_420_888 output. Created once and kept
-            // across sessions: only one reader may own the camera's output.
-            val reader = imageReader ?: ImageReader.newInstance(
-                captureSize.width, captureSize.height,
-                ImageFormat.YUV_420_888,
-                8   // max frames buffered for burst
-            ).also { imageReader = it }
-            val targets = listOf<Surface>(surface, reader.surface)
-
-            val callback = object : CameraCaptureSession.StateCallback() {
-                override fun onConfigured(session: CameraCaptureSession) {
-                    this@CameraEngine.session = session
-                    setRepeatingPreview()
-                }
-
-                override fun onConfigureFailed(session: CameraCaptureSession) {
-                    _ui.update { it.copy(lastError = "Session configure failed") }
-                }
-            }
-            if (Build.VERSION.SDK_INT >= 28) {
-                val config = SessionConfiguration(
-                    SessionConfiguration.SESSION_REGULAR,
-                    targets.map { OutputConfiguration(it) },
-                    HandlerExecutor(cameraHandler),
-                    callback
-                )
-                device.createCaptureSession(config)
-            } else {
-                @Suppress("DEPRECATION")
-                device.createCaptureSession(targets, callback, cameraHandler)
-            }
-        } catch (e: Exception) {
-            _ui.update { it.copy(lastError = "Session creation failed: ${e.message}") }
-        }
-    }
-
-    private fun setRepeatingPreview() {
-        val session = session ?: return
-        val device = cameraDevice ?: return
-        try {
-            val builder = device.createCaptureRequest(
-                CameraDevice.TEMPLATE_PREVIEW
-            )
-            previewSurface?.let { builder.addTarget(it) }
-            applyCameraRequestControls(builder, isStillCapture = false)
-            session.setRepeatingRequest(builder.build(), null, cameraHandler)
-        } catch (e: Exception) {
-            _ui.update { it.copy(lastError = "Preview request failed: ${e.message}") }
-        }
-    }
-
-    /** Applies the same camera settings to preview and still requests. */
-    private fun applyCameraRequestControls(
-        builder: CaptureRequest.Builder,
-        isStillCapture: Boolean
-    ) {
-        val ui = _ui.value
-        val manualExposure = ui.exposureTimeNs > 0 || ui.sensitivityIso > 100
-        val availableAeModes = characteristics?.get(
-            CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES
-        )
-        val availableAfModes = characteristics?.get(
-            CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES
-        )
-        val flashAvailable = characteristics?.get(
-            CameraCharacteristics.FLASH_INFO_AVAILABLE
-        ) == true
-        val availableControlModes = characteristics?.get(
-            CameraCharacteristics.CONTROL_AVAILABLE_MODES
-        )
-        val availableSceneModes = characteristics?.get(
-            CameraCharacteristics.CONTROL_AVAILABLE_SCENE_MODES
-        )
-        val useNightScene = nightModeEnabled && !manualExposure && flashMode == FLASH_OFF &&
-            availableAeModes?.contains(CaptureRequest.CONTROL_AE_MODE_ON) == true &&
-            availableControlModes?.contains(CaptureRequest.CONTROL_MODE_USE_SCENE_MODE) == true &&
-            availableSceneModes?.contains(CaptureRequest.CONTROL_SCENE_MODE_NIGHT) == true
-
-        builder.set(
-            CaptureRequest.CONTROL_MODE,
-            if (useNightScene) CaptureRequest.CONTROL_MODE_USE_SCENE_MODE
-            else CaptureRequest.CONTROL_MODE_AUTO
-        )
-        if (useNightScene) {
-            builder.set(
-                CaptureRequest.CONTROL_SCENE_MODE,
-                CaptureRequest.CONTROL_SCENE_MODE_NIGHT
-            )
-        }
-
-        val desiredAeMode = when {
-            manualExposure -> CaptureRequest.CONTROL_AE_MODE_OFF
-            flashMode == FLASH_AUTO -> CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH
-            flashMode == FLASH_ON -> CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH
-            else -> CaptureRequest.CONTROL_AE_MODE_ON
-        }
-        val aeMode = when {
-            availableAeModes == null -> desiredAeMode
-            desiredAeMode in availableAeModes -> desiredAeMode
-            CaptureRequest.CONTROL_AE_MODE_ON in availableAeModes -> CaptureRequest.CONTROL_AE_MODE_ON
-            else -> availableAeModes.firstOrNull() ?: CaptureRequest.CONTROL_AE_MODE_ON
-        }
-        builder.set(CaptureRequest.CONTROL_AE_MODE, aeMode)
-        val afMode = when {
-            ui.focusMode != FocusMode.Auto -> CaptureRequest.CONTROL_AF_MODE_OFF
-            availableAfModes == null -> CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
-            CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE in availableAfModes ->
-                CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
-            CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO in availableAfModes ->
-                CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
-            CaptureRequest.CONTROL_AF_MODE_AUTO in availableAfModes ->
-                CaptureRequest.CONTROL_AF_MODE_AUTO
-            else -> availableAfModes.firstOrNull() ?: CaptureRequest.CONTROL_AF_MODE_OFF
-        }
-        builder.set(CaptureRequest.CONTROL_AF_MODE, afMode)
-        if (ui.focusMode == FocusMode.Manual) {
-            builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, ui.focusDistance)
-        }
-
-        if (manualExposure) {
-            if (ui.exposureTimeNs > 0) {
-                builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, ui.exposureTimeNs)
-            }
-            if (ui.sensitivityIso > 100) {
-                builder.set(CaptureRequest.SENSOR_SENSITIVITY, ui.sensitivityIso)
-            }
-        } else {
-            // If the camera lacks a dedicated Night scene, nudge auto exposure
-            // brighter by one compensation step while retaining the user's EV.
-            val nightBias = if (nightModeEnabled && !useNightScene) 0.1f else 0f
-            val requestedCompensation = ((ui.evCompensation + nightBias) * 10).toInt()
-            val compensationRange = characteristics?.get(
-                CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE
-            )
-            val compensation = compensationRange?.let {
-                requestedCompensation.coerceIn(it.lower, it.upper)
-            } ?: requestedCompensation
-            builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, compensation)
-        }
-
-        // Most devices expose flash through AE modes. Use torch/single-flash as
-        // a fallback for devices that have a flash unit but no always-flash AE.
-        if (flashMode == FLASH_ON && flashAvailable &&
-            (manualExposure || aeMode != CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH)) {
-            builder.set(
-                CaptureRequest.FLASH_MODE,
-                if (isStillCapture && manualExposure) CaptureRequest.FLASH_MODE_SINGLE
-                else CaptureRequest.FLASH_MODE_TORCH
-            )
-        }
-        applyZoom(builder, ui.zoomRatio)
-    }
-
-    // ---- HUD controls -----------------------------------------------------
     open fun setZoom(ratio: Float) {
-        val clamped = ratio.coerceIn(getZoomMin(), getZoomMax())
-        _ui.update { it.copy(zoomRatio = clamped) }
-        applyZoomToSession()
+        val camera = boundCamera ?: return
+        val zoom = camera.cameraInfo.zoomState.value ?: return
+        val target = ratio.coerceIn(zoom.minZoomRatio, zoom.maxZoomRatio)
+        runCatching { camera.cameraControl.setZoomRatio(target) }
+            .onFailure { error ->
+                Log.e(TAG, "Zoom request rejected", error)
+                reportError("Could not change zoom: ${error.message ?: "unsupported ratio"}")
+            }
     }
 
-    private fun applyZoomToSession() {
-        val session = session ?: return
-        val device = cameraDevice ?: return
-        try {
-            val builder = device.createCaptureRequest(
-                CameraDevice.TEMPLATE_PREVIEW
-            )
-            previewSurface?.let { builder.addTarget(it) }
-            applyCameraRequestControls(builder, isStillCapture = false)
-            session.setRepeatingRequest(builder.build(), null, cameraHandler)
-        } catch (e: Exception) {
-            _ui.update { it.copy(lastError = "Zoom/param apply failed: ${e.message}") }
-        }
-    }
-
-    open fun setFocusMode(mode: FocusMode) {
-        _ui.update { it.copy(focusMode = mode) }
-        applyZoomToSession()
-    }
-
-    open fun setManualFocus(distance: Float) {
-        // distance in dioptres (m^-1); 0 = infinity, higher = closer
-        val clamped = distance.coerceIn(0f, 10f)
-        _ui.update { it.copy(focusDistance = clamped) }
-        val session = session ?: return
-        val device = cameraDevice ?: return
-        try {
-            val builder = device.createCaptureRequest(
-                CameraDevice.TEMPLATE_PREVIEW
-            )
-            previewSurface?.let { builder.addTarget(it) }
-            applyCameraRequestControls(builder, isStillCapture = false)
-            session.setRepeatingRequest(builder.build(), null, cameraHandler)
-        } catch (e: Exception) {
-            _ui.update { it.copy(lastError = "Manual focus failed: ${e.message}") }
-        }
+    fun zoomBy(scaleFactor: Float) {
+        if (!scaleFactor.isFinite() || scaleFactor <= 0f) return
+        setZoom(_ui.value.zoomRatio * scaleFactor)
     }
 
     open fun setFlashMode(mode: Int) {
         flashMode = mode.coerceIn(FLASH_OFF, FLASH_ON)
-        cameraHandler.post { applyZoomToSession() }
+        runOnMain {
+            applyFlashMode()
+        }
+    }
+
+    private fun applyFlashMode() {
+        val camera = boundCamera ?: return
+        val available = runCatching { camera.cameraInfo.hasFlashUnit() }.getOrDefault(false)
+        if (!available) return
+        if (_ui.value.captureMode == CaptureMode.Photo) {
+            imageCapture?.flashMode = cameraXFlashMode(flashMode)
+            runCatching { camera.cameraControl.enableTorch(false) }
+        } else {
+            runCatching { camera.cameraControl.enableTorch(flashMode == FLASH_ON) }
+                .onFailure { error -> Log.w(TAG, "Could not change video torch", error) }
+        }
+    }
+
+    private fun cameraXFlashMode(mode: Int): Int = when (mode) {
+        FLASH_AUTO -> ImageCapture.FLASH_MODE_AUTO
+        FLASH_ON -> ImageCapture.FLASH_MODE_ON
+        else -> ImageCapture.FLASH_MODE_OFF
     }
 
     open fun setNightMode(enabled: Boolean) {
         nightModeEnabled = enabled
-        cameraHandler.post { applyZoomToSession() }
+        applyExposureCompensation()
+    }
+
+    open fun setFocusMode(mode: FocusMode) {
+        _ui.update { it.copy(focusMode = mode) }
+        applyCameraSettings()
+    }
+
+    open fun setManualFocus(distance: Float) {
+        _ui.update { it.copy(focusDistance = distance.coerceIn(0f, 10f)) }
+        applyCameraSettings()
     }
 
     open fun setExposure(timeNs: Long, iso: Int, ev: Float) {
         _ui.update {
             it.copy(
-                exposureTimeNs = timeNs,
-                sensitivityIso = iso,
+                exposureTimeNs = timeNs.coerceAtLeast(0L),
+                sensitivityIso = iso.coerceAtLeast(100),
                 evCompensation = ev,
                 shutterText = if (timeNs <= 0) "Auto" else "%.3f".format(timeNs / 1e9),
                 isoText = if (iso <= 100) "Auto" else iso.toString(),
                 evText = if (ev == 0f) "0.0" else "%+.1f".format(ev)
             )
         }
-        applyZoomToSession()
+        applyCameraSettings()
+        applyExposureCompensation()
+    }
+
+    @OptIn(ExperimentalCamera2Interop::class)
+    @Suppress("DEPRECATION")
+    private fun applyCameraSettings() {
+        val camera = boundCamera ?: return
+        val camera2Control = runCatching { Camera2CameraControl.from(camera.cameraControl) }
+            .getOrElse {
+                Log.w(TAG, "Camera2 interop control is unavailable", it)
+                return
+            }
+        val state = _ui.value
+        val manualExposure = state.exposureTimeNs > 0L || state.sensitivityIso > 100
+        val options = CaptureRequestOptions.Builder()
+        if (state.focusMode != FocusMode.Auto) {
+            options.setCaptureRequestOption(
+                CaptureRequest.CONTROL_AF_MODE,
+                CaptureRequest.CONTROL_AF_MODE_OFF
+            )
+            if (state.focusMode == FocusMode.Manual) {
+                options.setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, state.focusDistance)
+            }
+        }
+        if (manualExposure) {
+            options.setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+            if (state.exposureTimeNs > 0L) {
+                options.setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, state.exposureTimeNs)
+            }
+            if (state.sensitivityIso > 100) {
+                options.setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, state.sensitivityIso)
+            }
+        }
+        val hasInteropOptions = state.focusMode != FocusMode.Auto || manualExposure
+        val executor = mainExecutor ?: return
+        try {
+            val clear = camera2Control.clearCaptureRequestOptions()
+            clear.addListener({
+                if (!hasInteropOptions || boundCamera !== camera) return@addListener
+                runCatching {
+                    camera2Control.setCaptureRequestOptions(options.build())
+                }.onFailure { error ->
+                    Log.w(TAG, "Camera2 advanced controls were rejected", error)
+                }
+            }, executor)
+        } catch (error: Exception) {
+            Log.w(TAG, "Could not apply Camera2 advanced controls", error)
+        }
+    }
+
+    private fun applyExposureCompensation() {
+        val camera = boundCamera ?: return
+        val step = runCatching {
+            camera.cameraInfo.exposureState.exposureCompensationStep.toFloat()
+        }.getOrDefault(0f)
+        if (step <= 0f) return
+        val requestedEv = _ui.value.evCompensation + if (nightModeEnabled) 0.7f else 0f
+        val range = camera.cameraInfo.exposureState.exposureCompensationRange
+        val index = (requestedEv / step).roundToInt().coerceIn(range.lower, range.upper)
+        runCatching { camera.cameraControl.setExposureCompensationIndex(index) }
+            .onFailure { error -> Log.w(TAG, "Exposure compensation request failed", error) }
+    }
+
+    private fun runOnMain(block: () -> Unit) {
+        val executor = mainExecutor ?: return
+        if (Looper.myLooper() == Looper.getMainLooper()) block() else executor.execute(block)
+    }
+
+    /** Use PreviewView's metering point factory for CameraX AF/AE metering. */
+    fun focusAt(x: Float, y: Float) {
+        val view = previewView ?: return
+        val camera = boundCamera ?: return
+        if (!_ui.value.cameraReady) return
+        val action = runCatching {
+            val point = view.meteringPointFactory.createPoint(x, y)
+            FocusMeteringAction.Builder(
+                point,
+                FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
+            ).setAutoCancelDuration(3, TimeUnit.SECONDS).build()
+        }.getOrElse { error ->
+            Log.w(TAG, "Invalid focus point", error)
+            return
+        }
+        runCatching { camera.cameraControl.startFocusAndMetering(action) }
+            .onFailure { error -> Log.w(TAG, "Focus/metering request failed", error) }
     }
 
     open fun setBurstCount(count: Int) {
@@ -584,259 +648,540 @@ open class CameraEngine(
         _ui.update { it.copy(aiEnhanceEnabled = enabled) }
     }
 
-    // ---- burst capture ----------------------------------------------------
     open fun captureBurst(onResult: (CaptureResult) -> Unit) {
-        fun errorResult(message: String) {
-            _ui.update { it.copy(processingState = ProcessingState.Error, lastError = message) }
-            onResult(
-                CaptureResult(
-                    cameraId = _ui.value.selectedCameraId,
-                    zoomRatio = _ui.value.zoomRatio,
-                    focusDistance = _ui.value.focusDistance,
-                    exposureTimeNs = _ui.value.exposureTimeNs,
-                    sensitivityIso = _ui.value.sensitivityIso,
-                    evCompensation = _ui.value.evCompensation
-                )
+        val ctx = context
+        if (Build.VERSION.SDK_INT <= 28 && ctx != null &&
+            ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            reportError("Storage permission is required to save photos on this Android version")
+            onResult(emptyCaptureResult())
+            return
+        }
+        val stillCapture = imageCapture
+        if (stillCapture == null || _ui.value.captureMode != CaptureMode.Photo) {
+            reportError("Photo capture is not available in the current mode")
+            onResult(emptyCaptureResult())
+            return
+        }
+        if (isProcessing()) {
+            onResult(emptyCaptureResult())
+            return
+        }
+
+        val frameCollector = imageAnalysis?.let {
+            BurstCollector(
+                expectedFrames = _ui.value.burstCount,
+                mirrorHorizontally = selectedLensFacing == CameraSelector.LENS_FACING_FRONT
             )
         }
+        activeBurst = frameCollector
+        _ui.update { it.copy(processingState = ProcessingState.CapturingBurst, lastError = null) }
 
-        val captureSession = session ?: run {
-            errorResult("Session not ready")
-            return
-        }
-        val device = cameraDevice ?: run {
-            errorResult("Camera not ready")
-            return
-        }
-        val reader = imageReader ?: run {
-            errorResult("ImageReader not ready")
-            return
-        }
-        val count = _ui.value.burstCount
-        val photoRotationDegrees = cameraRelativeRotation()
-        _ui.update { it.copy(processingState = ProcessingState.CapturingBurst) }
-
-        val latch = CountDownLatch(count)
-        val frameQueue = java.util.ArrayDeque<android.media.Image>()
-        val imageLock = Any()
-        var acceptingImages = true
-        val onImageAvailable = ImageReader.OnImageAvailableListener { source ->
-            // Each ImageReader buffer must be acquired and closed. Keep the
-            // images alive until submitBurst() has copied their plane bytes.
-            val image = runCatching { source.acquireNextImage() }.getOrNull()
-            if (image != null) {
-                synchronized(imageLock) {
-                    if (acceptingImages) {
-                        frameQueue.addLast(image)
-                        latch.countDown()
-                    } else {
-                        image.close()
-                    }
-                }
-            }
-        }
-        reader.setOnImageAvailableListener(onImageAvailable, cameraHandler)
-
-        cameraHandler.post {
-            try {
-                val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
-                builder.addTarget(reader.surface)
-                applyCameraRequestControls(builder, isStillCapture = true)
-                val request = builder.build()
-                repeat(count) { captureSession.capture(request, null, cameraHandler) }
-            } catch (error: Exception) {
-                _ui.update {
-                    it.copy(
-                        processingState = ProcessingState.Error,
-                        lastError = "Capture failed: ${error.message}"
-                    )
-                }
-                repeat(count) { latch.countDown() }
-            }
-        }
-
-        // Wait for frames off the camera thread, then submit them to native.
         scope.launch(Dispatchers.IO) {
-            val startNs = System.nanoTime()
-            val images = mutableListOf<android.media.Image>()
-            var imagesReleased = false
+            var mediaUri: Uri? = null
             var callbackSent = false
-            var closeError: Exception? = null
-            val closeImages = {
-                if (!imagesReleased) {
-                    imagesReleased = true
-                    images.forEach { image -> runCatching { image.close() } }
-                }
-            }
-
             try {
-                // A stuck sensor must not leave the capture UI busy forever.
-                val gotBurst = latch.await(5, TimeUnit.SECONDS)
-                synchronized(imageLock) { acceptingImages = false }
-                reader.setOnImageAvailableListener(null, cameraHandler)
-
-                var frameWidth = 0
-                var frameHeight = 0
-                while (true) {
-                    val image = synchronized(imageLock) {
-                        if (frameQueue.isEmpty()) null else frameQueue.removeFirst()
-                    } ?: break
-                    if (frameWidth == 0) {
-                        frameWidth = image.width
-                        frameHeight = image.height
-                    }
-                    images.add(image)
+                val photoDeferred = async { takePhotoToMediaStore(stillCapture) }
+                val frameDeferred = frameCollector?.let { collector ->
+                    async { withTimeoutOrNull(BURST_FRAME_TIMEOUT_MS) { collector.completed.await() } }
                 }
-                if (!gotBurst) {
-                    Log.w(TAG, "burst timed out after 5s — using ${images.size} frames")
+                val photoResult = runCatching { photoDeferred.await() }
+                photoResult.exceptionOrNull()?.let { error ->
+                    Log.e(TAG, "CameraX ImageCapture failed", error)
                 }
+                mediaUri = photoResult.getOrNull()
+                val batch = frameDeferred?.await()
 
-                _ui.update { it.copy(processingState = ProcessingState.AligningAndMerging) }
-                val result = try {
-                    processBurst(
-                        images,
-                        frameWidth,
-                        frameHeight,
-                        photoRotationDegrees,
-                        closeImages
-                    )
-                } catch (error: Exception) {
-                    closeError = error
-                    Log.e(TAG, "Burst processing failed: ${error.message}", error)
-                    null
+                val processed = batch?.let { processBurst(it) }
+                val fallbackPath = mediaUri?.let { uri -> copyMediaStorePhotoToCache(uri) }
+                var sourcePath = processed?.sourcePath?.takeIf(String::isNotBlank)
+                    ?: fallbackPath
+
+                if (sourcePath.isNullOrBlank() && processed != null) {
+                    sourcePath = processed.sourcePath
                 }
-                val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
-                Log.d(TAG, "captureBurst: frames=${images.size} ok=${result != null} " +
-                    "elapsed=${elapsedMs}ms")
-
-                _ui.update {
-                    it.copy(
-                        processingState = if (result != null) ProcessingState.Done
-                        else ProcessingState.Error,
-                        lastError = if (result != null) null
-                        else closeError?.message
-                            ?: if (images.isEmpty()) "No frames captured"
-                            else _ui.value.lastError ?: "Processing failed",
-                        processingProgress = if (result != null) 100 else 0
+                if (sourcePath.isNullOrBlank()) {
+                    throw IllegalStateException(
+                        photoResult.exceptionOrNull()?.message
+                            ?: "No still image or burst frames were captured"
                     )
                 }
-                onResult(result ?: CaptureResult(
-                    framesUsed = images.size,
+
+                if (mediaUri != null && processed?.sourcePath?.isNotBlank() == true) {
+                    replaceMediaStorePhoto(mediaUri!!, processed.sourcePath)
+                } else if (mediaUri == null) {
+                    mediaUri = insertPhotoIntoMediaStore(sourcePath!!)
+                }
+
+                val captureResult = processed?.copy(
+                    sourcePath = sourcePath!!,
                     cameraId = _ui.value.selectedCameraId,
                     zoomRatio = _ui.value.zoomRatio,
                     focusDistance = _ui.value.focusDistance,
                     exposureTimeNs = _ui.value.exposureTimeNs,
                     sensitivityIso = _ui.value.sensitivityIso,
-                    evCompensation = _ui.value.evCompensation
-                ))
+                    evCompensation = _ui.value.evCompensation,
+                    mediaStoreUri = mediaUri?.toString().orEmpty()
+                ) ?: CaptureResult(
+                    sourcePath = sourcePath!!,
+                    framesUsed = batch?.frames?.size ?: 1,
+                    cameraId = _ui.value.selectedCameraId,
+                    zoomRatio = _ui.value.zoomRatio,
+                    focusDistance = _ui.value.focusDistance,
+                    exposureTimeNs = _ui.value.exposureTimeNs,
+                    sensitivityIso = _ui.value.sensitivityIso,
+                    evCompensation = _ui.value.evCompensation,
+                    mediaStoreUri = mediaUri?.toString().orEmpty()
+                )
+                _ui.update { it.copy(processingState = ProcessingState.Done, processingProgress = 100, lastError = null) }
+                onResult(captureResult)
                 callbackSent = true
             } catch (error: Exception) {
-                closeError = error
-                Log.e(TAG, "Burst capture failed: ${error.message}", error)
+                Log.e(TAG, "Photo/burst capture failed", error)
                 _ui.update {
-                    it.copy(
-                        processingState = ProcessingState.Error,
-                        lastError = error.message ?: "Burst capture failed",
-                        processingProgress = 0
-                    )
+                    it.copy(processingState = ProcessingState.Error, processingProgress = 0,
+                        lastError = error.message ?: "Photo capture failed")
                 }
-                if (!callbackSent) {
-                    onResult(CaptureResult(cameraId = _ui.value.selectedCameraId))
-                    callbackSent = true
-                }
+                onResult(emptyCaptureResult())
+                callbackSent = true
             } finally {
-                synchronized(imageLock) {
-                    acceptingImages = false
-                    while (frameQueue.isNotEmpty()) {
-                        runCatching { frameQueue.removeFirst().close() }
-                    }
-                }
-                reader.setOnImageAvailableListener(null, cameraHandler)
-                closeImages()
-                if (!callbackSent) onResult(CaptureResult(cameraId = _ui.value.selectedCameraId))
+                if (activeBurst === frameCollector) activeBurst = null
+                if (!callbackSent) onResult(emptyCaptureResult())
             }
         }
     }
 
-    /**
-     * Exports the merged image of a job to a temp JPEG in the app cache dir.
-     * The job's merged cv::Mat is converted to an ARGB_8888 Bitmap via JNI,
-     * written to disk, and the Bitmap is recycled immediately so the review
-     * screen only holds a path — never a native buffer or a large Bitmap.
-     */
+    @Suppress("DEPRECATION")
+    private fun legacyPublicMediaPath(directoryName: String, displayName: String): String {
+        val directory = File(Environment.getExternalStoragePublicDirectory(directoryName), "TenApp")
+        if (!directory.isDirectory && !directory.mkdirs()) {
+            Log.w(TAG, "Could not create legacy MediaStore directory: ${directory.absolutePath}")
+        }
+        return File(directory, displayName).absolutePath
+    }
+
+    private suspend fun takePhotoToMediaStore(capture: ImageCapture): Uri =
+        suspendCancellableCoroutine { continuation ->
+            val ctx = context
+            val executor = mainExecutor
+            if (ctx == null || executor == null) {
+                continuation.resumeWithException(IllegalStateException("Camera context is unavailable"))
+                return@suspendCancellableCoroutine
+            }
+            val displayName = "ZoomForge_${System.currentTimeMillis()}.jpg"
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
+                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                if (Build.VERSION.SDK_INT >= 29) {
+                    put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/TenApp")
+                } else {
+                    put(
+                        MediaStore.Images.Media.DATA,
+                        legacyPublicMediaPath(Environment.DIRECTORY_PICTURES, displayName)
+                    )
+                }
+            }
+            val metadata = ImageCapture.Metadata().apply {
+                isReversedHorizontal = selectedLensFacing == CameraSelector.LENS_FACING_FRONT
+            }
+            val options = ImageCapture.OutputFileOptions.Builder(
+                ctx.contentResolver,
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                values
+            ).setMetadata(metadata).build()
+            try {
+                capture.takePicture(options, executor, object : ImageCapture.OnImageSavedCallback {
+                    override fun onImageSaved(output: ImageCapture.OutputFileResults) {
+                        val uri = output.savedUri
+                        if (continuation.isActive && uri != null) continuation.resume(uri)
+                        else if (continuation.isActive) {
+                            continuation.resumeWithException(IllegalStateException("ImageCapture returned no MediaStore URI"))
+                        }
+                    }
+
+                    override fun onError(exception: ImageCaptureException) {
+                        Log.e(TAG, "ImageCapture callback failed", exception)
+                        if (continuation.isActive) continuation.resumeWithException(exception)
+                    }
+                })
+            } catch (error: Exception) {
+                Log.e(TAG, "ImageCapture request could not start", error)
+                if (continuation.isActive) continuation.resumeWithException(error)
+            }
+        }
+
+    private suspend fun copyMediaStorePhotoToCache(uri: Uri): String? = withContext(Dispatchers.IO) {
+        val ctx = context ?: return@withContext null
+        try {
+            val input = ctx.contentResolver.openInputStream(uri)
+                ?: throw IllegalStateException("Could not read captured photo")
+            val file = File(ctx.cacheDir, "magiccam_capture_${System.currentTimeMillis()}.jpg")
+            input.use { source -> FileOutputStream(file).use { output -> source.copyTo(output) } }
+            file.absolutePath
+        } catch (error: Exception) {
+            Log.e(TAG, "Could not stage captured photo for review", error)
+            null
+        }
+    }
+
+    private suspend fun replaceMediaStorePhoto(uri: Uri, path: String) = withContext(Dispatchers.IO) {
+        val ctx = context ?: return@withContext
+        runCatching {
+            val output = ctx.contentResolver.openOutputStream(uri, "wt")
+                ?: throw IllegalStateException("Could not update MediaStore photo")
+            output.use { stream -> File(path).inputStream().use { it.copyTo(stream) } }
+            if (Build.VERSION.SDK_INT >= 29) {
+                ctx.contentResolver.update(
+                    uri,
+                    ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },
+                    null,
+                    null
+                )
+            }
+            runCatching {
+                ctx.contentResolver.update(
+                    uri,
+                    ContentValues().apply {
+                        put(MediaStore.Images.Media.ORIENTATION, exifRotationDegrees(path))
+                    },
+                    null,
+                    null
+                )
+            }.onFailure { error -> Log.w(TAG, "Could not update MediaStore image orientation", error) }
+        }.onFailure { error -> Log.w(TAG, "Could not replace MediaStore image with merged result", error) }
+    }
+
+    private suspend fun insertPhotoIntoMediaStore(path: String): Uri? = withContext(Dispatchers.IO) {
+        val ctx = context ?: return@withContext null
+        var uri: Uri? = null
+        try {
+            val displayName = "ZoomForge_${System.currentTimeMillis()}.jpg"
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
+                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                if (Build.VERSION.SDK_INT >= 29) {
+                    put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/TenApp")
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                } else {
+                    put(
+                        MediaStore.Images.Media.DATA,
+                        legacyPublicMediaPath(Environment.DIRECTORY_PICTURES, displayName)
+                    )
+                }
+            }
+            uri = ctx.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("Could not create MediaStore photo")
+            val output = ctx.contentResolver.openOutputStream(uri, "wt")
+                ?: throw IllegalStateException("Could not write MediaStore photo")
+            output.use { stream -> File(path).inputStream().use { it.copyTo(stream) } }
+            publishMediaStoreItem(uri)
+            runCatching {
+                ctx.contentResolver.update(
+                    uri,
+                    ContentValues().apply {
+                        put(MediaStore.Images.Media.ORIENTATION, exifRotationDegrees(path))
+                    },
+                    null,
+                    null
+                )
+            }.onFailure { error -> Log.w(TAG, "Could not update MediaStore image orientation", error) }
+            uri
+        } catch (error: Exception) {
+            Log.e(TAG, "Could not save fallback photo to MediaStore", error)
+            uri?.let { runCatching { ctx.contentResolver.delete(it, null, null) } }
+            null
+        }
+    }
+
+    private fun publishMediaStoreItem(uri: Uri) {
+        val ctx = context ?: return
+        if (Build.VERSION.SDK_INT < 29) return
+        val values = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+        ctx.contentResolver.update(uri, values, null, null)
+    }
+
+    fun startVideo() {
+        val ctx = context ?: return reportError("Camera context is unavailable")
+        if (_ui.value.captureMode != CaptureMode.Video) {
+            pendingVideoStart = false
+            reportError("Select video mode before recording")
+            return
+        }
+        if (_ui.value.isRecording || recording != null) return
+        if (ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.RECORD_AUDIO) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            reportError("Microphone permission is required to record video with audio")
+            return
+        }
+        if (Build.VERSION.SDK_INT <= 28 &&
+            ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            reportError("Storage permission is required to save video on this Android version")
+            return
+        }
+        val video = videoCapture
+        if (video == null || !_ui.value.cameraReady) {
+            if (_ui.value.availableCameras.isEmpty()) {
+                reportError("Video capture is not ready because no camera is available")
+                return
+            }
+            pendingVideoStart = true
+            ensureProvider()
+            bindWhenReady()
+            Log.i(TAG, "Queued video start until CameraX finishes binding")
+            return
+        }
+        pendingVideoStart = false
+        try {
+            val displayName = "ZoomForge_${System.currentTimeMillis()}.mp4"
+            val values = ContentValues().apply {
+                put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
+                put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                if (Build.VERSION.SDK_INT >= 29) {
+                    put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/TenApp")
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                } else {
+                    put(
+                        MediaStore.Video.Media.DATA,
+                        legacyPublicMediaPath(Environment.DIRECTORY_MOVIES, displayName)
+                    )
+                }
+            }
+            val output = MediaStoreOutputOptions.Builder(
+                ctx.contentResolver,
+                MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+            ).setContentValues(values).build()
+            val pending = video.output.prepareRecording(ctx, output).withAudioEnabled()
+            recording = pending.start(mainExecutor ?: ContextCompat.getMainExecutor(ctx)) { event ->
+                when (event) {
+                    is VideoRecordEvent.Start -> {
+                        _ui.update { it.copy(isRecording = true, lastError = null) }
+                        Log.i(TAG, "Video recording started")
+                    }
+                    is VideoRecordEvent.Finalize -> {
+                        recording = null
+                        val uri = event.outputResults.outputUri
+                        if (event.hasError()) {
+                            Log.e(TAG, "Video recording finalized with error ${event.error}")
+                            if (uri != Uri.EMPTY) runCatching { ctx.contentResolver.delete(uri, null, null) }
+                            _ui.update {
+                                it.copy(isRecording = false,
+                                    lastError = "Video recording failed (${event.error})")
+                            }
+                        } else {
+                            if (uri != Uri.EMPTY) runCatching { publishMediaStoreItem(uri) }
+                            _ui.update {
+                                it.copy(
+                                    isRecording = false,
+                                    lastVideoUri = uri.toString(),
+                                    lastVideoTimestampMs = System.currentTimeMillis(),
+                                    lastError = null
+                                )
+                            }
+                            Log.i(TAG, "Video saved: $uri")
+                        }
+                    }
+                    else -> Unit
+                }
+            }
+        } catch (error: SecurityException) {
+            Log.e(TAG, "Video permission denied", error)
+            reportError("Microphone permission is required to record video")
+        } catch (error: Exception) {
+            Log.e(TAG, "Could not start video recording", error)
+            reportError("Could not start video: ${error.message ?: "unknown error"}")
+        }
+    }
+
+    fun stopVideo() {
+        runOnMain {
+            val active = recording ?: return@runOnMain
+            runCatching { active.stop() }
+                .onFailure { error -> Log.e(TAG, "Could not stop video recording", error) }
+        }
+    }
+
+    private fun isProcessing(): Boolean = when (_ui.value.processingState) {
+        ProcessingState.CapturingBurst, ProcessingState.AligningAndMerging, ProcessingState.EnhancingAI -> true
+        else -> false
+    }
+
+    private fun emptyCaptureResult() = CaptureResult(
+        cameraId = _ui.value.selectedCameraId,
+        zoomRatio = _ui.value.zoomRatio,
+        focusDistance = _ui.value.focusDistance,
+        exposureTimeNs = _ui.value.exposureTimeNs,
+        sensitivityIso = _ui.value.sensitivityIso,
+        evCompensation = _ui.value.evCompensation
+    )
+
+    private data class BurstBatch(
+        val frames: List<BurstFrame>,
+        val width: Int,
+        val height: Int,
+        val rotationDegrees: Int,
+        val mirrorHorizontally: Boolean
+    )
+
+    private class BurstCollector(
+        val expectedFrames: Int,
+        val mirrorHorizontally: Boolean
+    ) {
+        val frames = mutableListOf<BurstFrame>()
+        var width = 0
+        var height = 0
+        var rotationDegrees = 0
+        val completed = CompletableDeferred<BurstBatch>()
+    }
+
+    private fun onImageProxy(proxy: ImageProxy) {
+        try {
+            val collector = activeBurst ?: return
+            synchronized(collector) {
+                if (activeBurst !== collector || collector.completed.isCompleted ||
+                    collector.frames.size >= collector.expectedFrames
+                ) return
+            }
+            val frame = copyBurstFrame(proxy)
+            synchronized(collector) {
+                if (activeBurst !== collector || collector.completed.isCompleted ||
+                    collector.frames.size >= collector.expectedFrames
+                ) return
+                if (collector.frames.isEmpty()) {
+                    collector.width = proxy.width
+                    collector.height = proxy.height
+                    collector.rotationDegrees = proxy.imageInfo.rotationDegrees
+                }
+                if (collector.width != proxy.width || collector.height != proxy.height) return
+                collector.frames += frame
+                if (collector.frames.size == collector.expectedFrames) {
+                    collector.completed.complete(
+                        BurstBatch(
+                            frames = collector.frames.toList(),
+                            width = collector.width,
+                            height = collector.height,
+                            rotationDegrees = collector.rotationDegrees,
+                            mirrorHorizontally = collector.mirrorHorizontally
+                        )
+                    )
+                }
+            }
+        } catch (error: Exception) {
+            Log.e(TAG, "Could not copy CameraX analysis frame", error)
+        } finally {
+            proxy.close()
+        }
+    }
+
+    private fun copyBurstFrame(proxy: ImageProxy): BurstFrame {
+        val planes = proxy.planes
+        require(planes.size == 3) { "ImageAnalysis did not provide YUV_420_888" }
+        val y = copyToDirectBuffer(planes[0].buffer)
+        val u = copyToDirectBuffer(planes[1].buffer)
+        val v = copyToDirectBuffer(planes[2].buffer)
+        return BurstFrame(
+            yBuffer = y,
+            uBuffer = u,
+            vBuffer = v,
+            yStride = planes[0].rowStride,
+            yPixelStride = planes[0].pixelStride,
+            uStride = planes[1].rowStride,
+            uPixelStride = planes[1].pixelStride,
+            vStride = planes[2].rowStride,
+            vPixelStride = planes[2].pixelStride,
+            timestampNs = proxy.imageInfo.timestamp
+        )
+    }
+
+    private fun copyToDirectBuffer(buffer: ByteBuffer): ByteBuffer {
+        val source = buffer.duplicate()
+        val direct = ByteBuffer.allocateDirect(source.remaining())
+        direct.put(source)
+        direct.flip()
+        return direct
+    }
+
+    /** Rotates/mirrors merged pixels and writes normal EXIF orientation for MediaStore. */
     private suspend fun exportMergedBitmap(
         jobId: Int,
         tag: String,
-        rotationDegrees: Int
+        rotationDegrees: Int,
+        mirrorHorizontally: Boolean
     ): String? {
-        val ctx = appContext ?: return null
+        val ctx = context ?: return null
         return withContext(Dispatchers.IO) {
-            val bmp = NativeBridge.retrieveMergedBitmap(jobId) ?: return@withContext null
-            val path: String? = try {
-                // Distinct names per stage — the "before" file must survive the
-                // SR overwrite or the comparison shows the same image twice.
-                val file = java.io.File(ctx.cacheDir, "magiccam_${tag}_${jobId}.jpg")
-                java.io.FileOutputStream(file).use { out ->
-                    bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 92, out)
+            val bitmap = NativeBridge.retrieveMergedBitmap(jobId) ?: return@withContext null
+            var outputBitmap = bitmap
+            try {
+                val normalizedRotation = ((rotationDegrees % 360) + 360) % 360
+                if (normalizedRotation != 0) {
+                    val rotated = android.graphics.Bitmap.createBitmap(
+                        outputBitmap,
+                        0,
+                        0,
+                        outputBitmap.width,
+                        outputBitmap.height,
+                        android.graphics.Matrix().apply { postRotate(normalizedRotation.toFloat()) },
+                        true
+                    )
+                    if (rotated !== outputBitmap) outputBitmap.recycle()
+                    outputBitmap = rotated
                 }
-                if (rotationDegrees % 360 != 0) {
-                    runCatching {
-                        val orientation = when ((rotationDegrees % 360 + 360) % 360) {
-                            90 -> android.media.ExifInterface.ORIENTATION_ROTATE_90
-                            180 -> android.media.ExifInterface.ORIENTATION_ROTATE_180
-                            270 -> android.media.ExifInterface.ORIENTATION_ROTATE_270
-                            else -> android.media.ExifInterface.ORIENTATION_NORMAL
-                        }
-                        android.media.ExifInterface(file.absolutePath).apply {
-                            setAttribute(
-                                android.media.ExifInterface.TAG_ORIENTATION,
-                                orientation.toString()
-                            )
-                            saveAttributes()
-                        }
-                    }.onFailure { error ->
-                        Log.w(TAG, "Could not store photo orientation: ${error.message}")
+                if (mirrorHorizontally) {
+                    val mirrored = android.graphics.Bitmap.createBitmap(
+                        outputBitmap,
+                        0,
+                        0,
+                        outputBitmap.width,
+                        outputBitmap.height,
+                        android.graphics.Matrix().apply {
+                            setScale(-1f, 1f, outputBitmap.width / 2f, outputBitmap.height / 2f)
+                        },
+                        true
+                    )
+                    if (mirrored !== outputBitmap) outputBitmap.recycle()
+                    outputBitmap = mirrored
+                }
+                val file = File(ctx.cacheDir, "magiccam_${tag}_${jobId}.jpg")
+                FileOutputStream(file).use { output ->
+                    check(outputBitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 92, output)) {
+                        "Could not encode merged photo"
                     }
                 }
+                android.media.ExifInterface(file.absolutePath).apply {
+                    setAttribute(
+                        android.media.ExifInterface.TAG_ORIENTATION,
+                        android.media.ExifInterface.ORIENTATION_NORMAL.toString()
+                    )
+                    saveAttributes()
+                }
                 file.absolutePath
-            } catch (e: Exception) {
-                Log.e(TAG, "exportMergedBitmap write failed: ${e.message}")
+            } catch (error: Exception) {
+                Log.e(TAG, "Could not export merged bitmap", error)
                 null
             } finally {
-                if (!bmp.isRecycled) bmp.recycle()
+                if (outputBitmap !== bitmap && !outputBitmap.isRecycled) outputBitmap.recycle()
+                if (!bitmap.isRecycled) bitmap.recycle()
             }
-            path
         }
     }
 
-    // ---- Phase 3: super-resolution ----------------------------------------
-    /**
-     * Initialises the NCNN super-resolution engine. The `.param` and `.bin`
-     * model files are copied from app assets into the cache dir on first
-     * call (idempotent). Runs on the IO dispatcher; safe to call multiple
-     * times — subsequent calls are no-ops once initialised.
-     */
     private suspend fun ensureSuperResInitialized(): Boolean {
-        val ctx = appContext ?: return false
+        val ctx = context ?: return false
         return withContext(Dispatchers.IO) {
             if (srInitialized) return@withContext true
-            if (!NativeBridge.isLoaded()) {
-                Log.w(TAG, "Native not loaded — cannot init SR")
-                return@withContext false
-            }
-            val t0 = System.nanoTime()
-            val cacheDir = java.io.File(ctx.cacheDir, "magiccam_sr")
-            if (!cacheDir.exists()) cacheDir.mkdirs()
+            if (!NativeBridge.isLoaded()) return@withContext false
+            val modelDir = File(ctx.cacheDir, "magiccam_sr").apply { mkdirs() }
             val paramName = "realesr-general-x4v3.param"
             val binName = "realesr-general-x4v3.bin"
-            val paramFile = java.io.File(cacheDir, paramName)
-            val binFile = java.io.File(cacheDir, binName)
-
             val ok = try {
-                copyAssetToFile("magiccam_sr/$paramName", paramFile)
-                copyAssetToFile("magiccam_sr/$binName", binFile)
+                copyAssetToFile("magiccam_sr/$paramName", File(modelDir, paramName))
+                copyAssetToFile("magiccam_sr/$binName", File(modelDir, binName))
                 NativeBridge.initSuperRes(
-                    modelDir = cacheDir.absolutePath,
+                    modelDir = modelDir.absolutePath,
                     paramName = paramName,
                     binName = binName,
                     scale = 4,
@@ -848,254 +1193,117 @@ open class CameraEngine(
                     claheGrid = 8,
                     sharpenAmount = 0.35f
                 )
-            } catch (e: Exception) {
-                Log.e(TAG, "SR init exception: ${e.message}")
+            } catch (error: Exception) {
+                Log.e(TAG, "Super-resolution initialization failed", error)
                 false
             }
             srInitialized = ok
-            Log.d(TAG, "ensureSuperResInitialized: ok=$ok " +
-                    "elapsed=${(System.nanoTime() - t0) / 1_000_000L}ms")
             ok
         }
     }
 
-    private fun copyAssetToFile(assetPath: String, dest: java.io.File) {
-        val ctx = appContext ?: throw IllegalStateException("no app context")
+    @Volatile private var srInitialized = false
+
+    private fun copyAssetToFile(assetPath: String, dest: File) {
+        val ctx = context ?: throw IllegalStateException("No application context")
         ctx.assets.open(assetPath).use { input ->
-            java.io.FileOutputStream(dest).use { out ->
-                input.copyTo(out)
-            }
+            FileOutputStream(dest).use { output -> input.copyTo(output) }
         }
     }
 
-    /** Runs tiled super-resolution on a stored job; null means use the merge fallback. */
     private suspend fun runSuperResolution(jobId: Int): SuperResResult? {
         if (!NativeBridge.isLoaded()) return null
-        val t0 = System.nanoTime()
-        val sr = NativeBridge.runSuperResolution(jobId)
-        val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
-        if (sr == null || !sr.ok) {
-            Log.w(TAG, "runSuperResolution failed: ok=${sr?.ok} " +
-                    "backend=${sr?.backend} elapsed=${elapsedMs}ms")
+        val startNs = System.nanoTime()
+        val result = NativeBridge.runSuperResolution(jobId)
+        val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+        if (result == null || !result.ok) {
+            Log.w(TAG, "Super-resolution failed after ${elapsedMs}ms")
             return null
         }
-        Log.d(TAG, "runSuperResolution: backend=${sr.backend} " +
-                "tiles=${sr.tilesProcessed} native=${"%.1f".format(sr.totalMs)}ms " +
-                "kotlin=${elapsedMs}ms")
-        return sr
+        return result
+    }
+
+    private suspend fun processBurst(batch: BurstBatch): CaptureResult? {
+        if (batch.frames.isEmpty() || !NativeBridge.isLoaded()) return null
+        _ui.update { it.copy(processingState = ProcessingState.AligningAndMerging) }
+        val jobId = NativeBridge.submitBurst(batch.width, batch.height, batch.frames)
+        if (jobId < 0) {
+            Log.e(TAG, "Native bridge rejected burst frames")
+            return null
+        }
+        try {
+            val merge = NativeBridge.alignAndMerge(jobId) ?: return null
+            if (merge.fallback == 2) return null
+            val mergedPath = exportMergedBitmap(
+                jobId,
+                "merged",
+                batch.rotationDegrees,
+                batch.mirrorHorizontally
+            ) ?: return null
+            var enhancedPath = ""
+            var srMs = 0.0
+            var srBackend = ""
+            var srTiles = 0
+            if (_ui.value.aiEnhanceEnabled) {
+                _ui.update { it.copy(processingState = ProcessingState.EnhancingAI) }
+                val sr = if (ensureSuperResInitialized()) runSuperResolution(jobId) else null
+                if (sr != null) {
+                    srMs = sr.totalMs
+                    srBackend = sr.backend
+                    srTiles = sr.tilesProcessed
+                    enhancedPath = exportMergedBitmap(
+                        jobId,
+                        "enhanced",
+                        batch.rotationDegrees,
+                        batch.mirrorHorizontally
+                    ).orEmpty()
+                }
+            }
+            return CaptureResult(
+                sourcePath = mergedPath,
+                enhancedPath = enhancedPath,
+                processingMs = (merge.totalMs + srMs).toLong(),
+                mergeMs = merge.totalMs.toLong(),
+                srMs = srMs.toLong(),
+                srBackend = srBackend,
+                srTiles = srTiles,
+                framesUsed = merge.framesUsed,
+                cameraId = _ui.value.selectedCameraId,
+                zoomRatio = _ui.value.zoomRatio,
+                focusDistance = _ui.value.focusDistance,
+                exposureTimeNs = _ui.value.exposureTimeNs,
+                sensitivityIso = _ui.value.sensitivityIso,
+                evCompensation = _ui.value.evCompensation
+            )
+        } catch (error: Exception) {
+            Log.e(TAG, "Burst processing failed", error)
+            return null
+        } finally {
+            NativeBridge.releaseJob(jobId)
+        }
     }
 
     /**
-     * Phase 3 orchestration: after align+merge produces a job, optionally
-     * run super-resolution and export the final result.
-     *
-     * Safe fallback: if AI is disabled, the model is unavailable, or SR
-     * fails, the merged image is still exported and returned.
+     * Stops camera resources when the Activity leaves the foreground. CameraX
+     * lifecycle binding will also stop automatically; explicit unbind avoids
+     * retaining the sensor while ReviewActivity owns the foreground.
      */
-    private suspend fun processBurst(
-        images: List<android.media.Image>,
-        width: Int,
-        height: Int,
-        rotationDegrees: Int,
-        releaseImages: () -> Unit
-    ): CaptureResult? {
-        try {
-            if (images.isEmpty()) return null
-            if (!NativeBridge.isLoaded()) {
-                Log.w(TAG, "Native library not loaded — skipping align/merge")
-                return null
-            }
-
-            // Image.Plane buffers are valid only while their parent Image is
-            // open. NativeBridge copies them synchronously; release the camera
-            // buffers immediately after that call instead of after inference.
-            val frames = images.map(::toBurstFrame)
-            val jobId = try {
-                NativeBridge.submitBurst(
-                    if (width > 0) width else _ui.value.previewSize.width,
-                    if (height > 0) height else _ui.value.previewSize.height,
-                    frames
-                )
-            } finally {
-                releaseImages()
-            }
-            if (jobId < 0) {
-                Log.e(TAG, "submitBurst failed")
-                return null
-            }
-
-            try {
-                val am = NativeBridge.alignAndMerge(jobId)
-                    ?: run {
-                        Log.e(TAG, "alignAndMerge failed for jobId=$jobId")
-                        return null
-                    }
-                if (am.fallback == 2) {
-                    Log.e(TAG, "alignAndMerge returned an empty result for jobId=$jobId")
-                    return null
-                }
-
-                val mergedPath = exportMergedBitmap(jobId, "merged", rotationDegrees)
-                if (mergedPath == null) {
-                    Log.e(TAG, "Could not export merged image for jobId=$jobId")
-                    return null
-                }
-
-                // --- Phase 3: optional tiled super-resolution ---------------
-                var enhancedPath: String? = null
-                var srMs = 0.0
-                var srBackend = ""
-                var srTiles = 0
-                if (_ui.value.aiEnhanceEnabled) {
-                    _ui.update { it.copy(processingState = ProcessingState.EnhancingAI) }
-                    val sr = if (ensureSuperResInitialized()) {
-                        runSuperResolution(jobId)
-                    } else {
-                        Log.w(TAG, "SR model unavailable — using the merged image")
-                        null
-                    }
-                    if (sr != null) {
-                        srMs = sr.totalMs
-                        srBackend = sr.backend
-                        srTiles = sr.tilesProcessed
-                        enhancedPath = exportMergedBitmap(jobId, "enhanced", rotationDegrees)
-                        if (enhancedPath != null) {
-                            Log.i(TAG, "SR complete: backend=${sr.backend} " +
-                                "tiles=${sr.tilesProcessed} totalMs=${"%.1f".format(srMs)}")
-                        } else {
-                            Log.w(TAG, "SR export failed — retaining the merged image")
-                        }
-                    } else {
-                        Log.w(TAG, "SR failed or unavailable — using the merged image")
-                    }
-                } else {
-                    Log.d(TAG, "AI Enhance disabled — skipping super-resolution")
-                }
-
-                val fallback = when (am.fallback) {
-                    0 -> "merged"
-                    1 -> "single-best"
-                    else -> "unknown"
-                }
-                Log.d(TAG, "alignAndMerge: framesUsed=${am.framesUsed} " +
-                    "fallback=$fallback totalMs=${"%.1f".format(am.totalMs)}")
-
-                return CaptureResult(
-                    sourcePath = mergedPath,
-                    enhancedPath = enhancedPath ?: "",
-                    processingMs = (am.totalMs + srMs).toLong(),
-                    mergeMs = am.totalMs.toLong(),
-                    srMs = srMs.toLong(),
-                    srBackend = srBackend,
-                    srTiles = srTiles,
-                    framesUsed = am.framesUsed,
-                    cameraId = _ui.value.selectedCameraId,
-                    zoomRatio = _ui.value.zoomRatio,
-                    focusDistance = _ui.value.focusDistance,
-                    exposureTimeNs = _ui.value.exposureTimeNs,
-                    sensitivityIso = _ui.value.sensitivityIso,
-                    evCompensation = _ui.value.evCompensation
-                )
-            } finally {
-                NativeBridge.releaseJob(jobId)
-            }
-        } finally {
-            // Also covers empty input, failed native loading and exceptions
-            // before the JNI copy has been started.
-            releaseImages()
-        }
-    }
-
-    private fun toBurstFrame(image: android.media.Image): BurstFrame {
-        val y = image.planes[0]
-        val u = image.planes[1]
-        val v = image.planes[2]
-        return BurstFrame(
-            yBuffer = y.buffer,
-            uBuffer = u.buffer,
-            vBuffer = v.buffer,
-            yStride = y.rowStride,
-            yPixelStride = y.pixelStride,
-            uStride = u.rowStride,
-            uPixelStride = u.pixelStride,
-            vStride = v.rowStride,
-            vPixelStride = v.pixelStride,
-            timestampNs = image.timestamp
-        )
-    }
-
-    // ---- helpers ----------------------------------------------------------
-    private fun getZoomMin(): Float = zoomRangeOf(characteristics)?.lower ?: 1.0f
-
-    private fun getZoomMax(): Float = zoomMaxOf(characteristics)
-
-    private fun zoomMaxOf(c: CameraCharacteristics?): Float =
-        zoomRangeOf(c)?.upper
-            ?: c?.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM)?.coerceAtLeast(1f)
-            ?: 1.0f
-
-    /** CONTROL_ZOOM_RATIO_RANGE landed in API 30. */
-    private fun zoomRangeOf(c: CameraCharacteristics?): android.util.Range<Float>? =
-        if (Build.VERSION.SDK_INT >= 30) c?.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
-        else null
-
-    private fun applyZoom(builder: CaptureRequest.Builder, ratio: Float) {
-        if (Build.VERSION.SDK_INT >= 30 && zoomRangeOf(characteristics) != null) {
-            builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, ratio)
-            return
-        }
-        val activeArray = characteristics?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
-            ?: return
-        val safeRatio = ratio.coerceAtLeast(1f)
-        val cropWidth = (activeArray.width() / safeRatio).toInt().coerceAtLeast(1)
-        val cropHeight = (activeArray.height() / safeRatio).toInt().coerceAtLeast(1)
-        val left = activeArray.left + (activeArray.width() - cropWidth) / 2
-        val top = activeArray.top + (activeArray.height() - cropHeight) / 2
-        builder.set(
-            CaptureRequest.SCALER_CROP_REGION,
-            android.graphics.Rect(left, top, left + cropWidth, top + cropHeight)
-        )
-    }
-
-    private fun cameraRelativeRotation(): Int {
-        val sensorOrientation = characteristics?.get(
-            CameraCharacteristics.SENSOR_ORIENTATION
-        ) ?: 0
-        val displayDegrees = when (previewDisplayRotation) {
-            android.view.Surface.ROTATION_90 -> 90
-            android.view.Surface.ROTATION_180 -> 180
-            android.view.Surface.ROTATION_270 -> 270
-            else -> 0
-        }
-        val facing = characteristics?.get(CameraCharacteristics.LENS_FACING)
-            ?: CameraCharacteristics.LENS_FACING_BACK
-        return if (facing == CameraCharacteristics.LENS_FACING_FRONT) {
-            (sensorOrientation + displayDegrees) % 360
-        } else {
-            (sensorOrientation - displayDegrees + 360) % 360
-        }
-    }
-
     fun close() {
-        cameraHandler.post {
-            try { session?.close() } catch (_: Exception) {}
-            try { cameraDevice?.close() } catch (_: Exception) {}
-            try { imageReader?.close() } catch (_: Exception) {}
-            session = null
-            cameraDevice = null
-            openingCameraId = null
-            imageReader = null
-            _ui.update { it.copy(processingState = ProcessingState.Idle) }
-            // Keep potentially blocking NCNN/Vulkan teardown off the UI thread.
-            // The next enhancement initializes a fresh engine.
+        foregroundActive = false
+        pendingVideoStart = false
+        stopVideo()
+        activeBurst = null
+        unbindUseCases()
+        if (NativeBridge.isLoaded()) {
             NativeBridge.shutdownSuperRes()
             srInitialized = false
         }
+        _ui.update { it.copy(isRecording = false, processingState = ProcessingState.Idle) }
     }
 
     fun release() {
         close()
-        if (cameraStarted) cameraThread.quitSafely()
-        scopeJob.cancel()
+        analysisExecutor.shutdown()
+        scope.cancel()
     }
 }

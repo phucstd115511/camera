@@ -1,7 +1,9 @@
 package com.magiccam
 
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
+import android.view.OrientationEventListener
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.ActivityResultLauncher
@@ -30,12 +32,30 @@ class MainActivity : ComponentActivity() {
         CameraViewModel.Factory(engine)
     }
     private val cameraViewModel by cameraViewModelDelegate
-    private lateinit var cameraPermission: ActivityResultLauncher<String>
+    private lateinit var cameraPermissions: ActivityResultLauncher<Array<String>>
+    private lateinit var microphonePermission: ActivityResultLauncher<String>
+    private var pendingVideoStart = false
+    private var orientationListener: OrientationEventListener? = null
 
-    private fun hasCameraPermission(): Boolean =
-        ContextCompat.checkSelfPermission(
-            this, android.Manifest.permission.CAMERA
-        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+    private fun hasPermission(permission: String): Boolean =
+        ContextCompat.checkSelfPermission(this, permission) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+
+    private fun hasCameraPermission(): Boolean = hasPermission(android.Manifest.permission.CAMERA)
+
+    private fun requiredCameraPermissions(): Array<String> = buildList {
+        add(android.Manifest.permission.CAMERA)
+        if (Build.VERSION.SDK_INT <= 28) add(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
+    }.toTypedArray()
+
+    private fun requestAudioAndStartVideo() {
+        if (hasPermission(android.Manifest.permission.RECORD_AUDIO)) {
+            cameraViewModel.startVideo()
+        } else {
+            pendingVideoStart = true
+            microphonePermission.launch(android.Manifest.permission.RECORD_AUDIO)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -50,14 +70,46 @@ class MainActivity : ComponentActivity() {
                 WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         }
 
-        cameraPermission = registerForActivityResult(
+        cameraPermissions = registerForActivityResult(
+            ActivityResultContracts.RequestMultiplePermissions()
+        ) { grants ->
+            val cameraGranted = grants[android.Manifest.permission.CAMERA] == true || hasCameraPermission()
+            if (cameraGranted) {
+                cameraViewModel.engine?.resume()
+                cameraViewModel.discoverCameras()
+                if (Build.VERSION.SDK_INT <= 28 &&
+                    !hasPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                ) {
+                    cameraViewModel.engine?.reportError(
+                        "Storage permission is needed to save photos on this Android version"
+                    )
+                }
+            } else {
+                cameraViewModel.engine?.reportError("Camera permission denied. Allow camera access to continue.")
+            }
+        }
+        microphonePermission = registerForActivityResult(
             ActivityResultContracts.RequestPermission()
         ) { granted ->
-            if (granted) cameraViewModel.discoverCameras()
-            else cameraViewModel.engine?.reportError("Camera permission denied")
+            val shouldStart = pendingVideoStart
+            pendingVideoStart = false
+            if (granted && shouldStart) cameraViewModel.startVideo()
+            else if (shouldStart) {
+                cameraViewModel.engine?.reportError(
+                    "Microphone permission denied. Video requires audio access."
+                )
+            }
         }
-        if (!hasCameraPermission()) {
-            cameraPermission.launch(android.Manifest.permission.CAMERA)
+        orientationListener = object : OrientationEventListener(this) {
+            override fun onOrientationChanged(orientation: Int) {
+                if (orientation != ORIENTATION_UNKNOWN) {
+                    cameraViewModel.engine?.updateDeviceOrientation(orientation)
+                }
+            }
+        }
+        val missingPermissions = requiredCameraPermissions().filterNot(::hasPermission)
+        if (missingPermissions.isNotEmpty()) {
+            cameraPermissions.launch(missingPermissions.toTypedArray())
         }
 
         setContent {
@@ -90,8 +142,24 @@ class MainActivity : ComponentActivity() {
                     state = state,
                     vm = vm,
                     lastCapture = lastCapture,
+                    lifecycleOwner = this@MainActivity,
                     onCapture = { vm.captureBurst() },
-                    onOpenLastCapture = { lastCapture?.let(openReview) }
+                    onOpenLastCapture = { lastCapture?.let(openReview) },
+                    onOpenLastVideo = { uri ->
+                        try {
+                            startActivity(
+                                Intent(Intent.ACTION_VIEW).apply {
+                                    setDataAndType(android.net.Uri.parse(uri), "video/mp4")
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                            )
+                        } catch (error: Exception) {
+                            cameraViewModel.engine?.reportError(
+                                "Could not open the recorded video: ${error.message ?: "no video player available"}"
+                            )
+                        }
+                    },
+                    onRequestVideoAudioPermission = ::requestAudioAndStartVideo
                 )
 
                 // Retry after the user returns from Settings with permission enabled.
@@ -106,13 +174,24 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (hasCameraPermission()) cameraViewModel.discoverCameras()
+        orientationListener?.let { listener ->
+            if (listener.canDetectOrientation()) listener.enable()
+        }
+        if (hasCameraPermission()) {
+            cameraViewModel.engine?.resume()
+            cameraViewModel.discoverCameras()
+        }
     }
 
     override fun onPause() {
-        // Review owns the foreground while this Activity is paused. Stop the
-        // sensor and release any SR weights/GPU allocators to reduce heat/RAM.
-        if (cameraViewModelDelegate.isInitialized()) cameraViewModel.engine?.close()
+        orientationListener?.disable()
         super.onPause()
+    }
+
+    override fun onStop() {
+        // A transient permission sheet may pause but not stop this Activity.
+        // Close only once the camera screen is no longer visible.
+        if (cameraViewModelDelegate.isInitialized()) cameraViewModel.engine?.close()
+        super.onStop()
     }
 }
