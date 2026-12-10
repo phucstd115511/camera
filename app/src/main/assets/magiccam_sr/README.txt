@@ -11,9 +11,14 @@ SHA-256:
 
 The NCNN graph declares input blob "data" and output blob "output". Only
 trailing horizontal whitespace was removed from the text `.param`; graph tokens
-and the `.bin` weights are unchanged. The Kotlin camera engine copies this pair
-to cacheDir/magiccam_sr/ and
-passes the matching filenames to NativeBridge. Configuration: scale 4,
+and the `.bin` weights are unchanged. The `.param` is LF-terminated and starts
+with NCNN magic `7767517`. Its 74 LF terminators mean a CRLF checkout would
+add exactly 74 bytes (6,413 total), without changing graph tokens. Root
+`.gitattributes` marks both model extensions as binary, preventing that
+checkout-time conversion. Runtime verification uses SHA-256 as the authority;
+recorded file sizes are diagnostics only.
+The Kotlin camera engine copies this pair to cacheDir/magiccam_sr/ and passes
+the matching filenames to NativeBridge. Configuration: scale 4,
 input tile 256, overlap 32, 4 CPU threads, Vulkan requested, CLAHE clip 2.0
 (grid 8), sharpen 0.35. Inference validates that the model actually emits 4x.
 

@@ -7,8 +7,10 @@ internal object SuperResModelSpec {
     const val INPUT_BLOB = "data"
     const val OUTPUT_BLOB = "output"
 
-    const val PARAM_BYTES = 6_339L
-    const val BIN_BYTES = 2_435_272L
+    const val PARAM_MAGIC = "7767517"
+    // Size hints are diagnostic only; SHA-256 is the authoritative asset check.
+    const val PARAM_SIZE_HINT_BYTES = 6_339L
+    const val BIN_SIZE_HINT_BYTES = 2_435_272L
     const val PARAM_SHA256 = "77e97ac977c2572ca9d94374a098407845f4fc76eed82cf03c70c9c829b61af3"
     const val BIN_SHA256 = "01450f4a79b81c0f1f3eeefc31121167886125c25e41a6d4773e8ec8062528a1"
 

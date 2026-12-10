@@ -1217,21 +1217,24 @@ open class CameraEngine(appContext: Context?) {
     private suspend fun ensureSuperResInitialized(): String? {
         val ctx = context ?: run {
             val reason = "Application context is unavailable"
-            Log.e(SR_TAG, "init fallback: $reason")
+            Log.e(SR_TAG, "ensureSuperResInitialized: ok=false reason=$reason")
             return reason
         }
         return withContext(Dispatchers.IO) {
-            if (srInitialized) return@withContext null
+            if (srInitialized) {
+                Log.i(SR_TAG, "ensureSuperResInitialized: ok=true backend=already-initialized")
+                return@withContext null
+            }
             if (!NativeBridge.isLoaded()) {
                 val reason = "Native library/pipeline is not loaded"
-                Log.e(SR_TAG, "init fallback: $reason")
+                Log.e(SR_TAG, "ensureSuperResInitialized: ok=false reason=$reason")
                 return@withContext reason
             }
 
             val modelDir = File(ctx.cacheDir, "magiccam_sr")
             if (!modelDir.isDirectory && !modelDir.mkdirs()) {
                 val reason = "Could not create model cache directory ${modelDir.absolutePath}"
-                Log.e(SR_TAG, "init fallback: $reason")
+                Log.e(SR_TAG, "ensureSuperResInitialized: ok=false reason=$reason")
                 return@withContext reason
             }
 
@@ -1240,17 +1243,26 @@ open class CameraEngine(appContext: Context?) {
             val initStartNs = System.nanoTime()
             try {
                 val (paramBytes, paramSha) = copyAssetToFile(
-                    "magiccam_sr/${SuperResModelSpec.PARAM_FILE}", paramFile,
-                    SuperResModelSpec.PARAM_BYTES, SuperResModelSpec.PARAM_SHA256
+                    assetPath = "magiccam_sr/${SuperResModelSpec.PARAM_FILE}",
+                    dest = paramFile,
+                    expectedSizeHintBytes = SuperResModelSpec.PARAM_SIZE_HINT_BYTES,
+                    expectedSha256 = SuperResModelSpec.PARAM_SHA256,
+                    expectedMagic = SuperResModelSpec.PARAM_MAGIC
                 )
                 val (binBytes, binSha) = copyAssetToFile(
-                    "magiccam_sr/${SuperResModelSpec.BIN_FILE}", binFile,
-                    SuperResModelSpec.BIN_BYTES, SuperResModelSpec.BIN_SHA256
+                    assetPath = "magiccam_sr/${SuperResModelSpec.BIN_FILE}",
+                    dest = binFile,
+                    expectedSizeHintBytes = SuperResModelSpec.BIN_SIZE_HINT_BYTES,
+                    expectedSha256 = SuperResModelSpec.BIN_SHA256
                 )
                 Log.i(
                     SR_TAG,
-                    "model assets verified param=${paramFile.absolutePath} bytes=$paramBytes sha256=$paramSha " +
-                        "bin=${binFile.absolutePath} bytes=$binBytes sha256=$binSha"
+                    "model assets verified " +
+                        "param expectedSizeHint=${SuperResModelSpec.PARAM_SIZE_HINT_BYTES} actualSize=$paramBytes " +
+                        "expectedSha256=${SuperResModelSpec.PARAM_SHA256} actualSha256=$paramSha " +
+                        "magic=${SuperResModelSpec.PARAM_MAGIC}; " +
+                        "bin expectedSizeHint=${SuperResModelSpec.BIN_SIZE_HINT_BYTES} actualSize=$binBytes " +
+                        "expectedSha256=${SuperResModelSpec.BIN_SHA256} actualSha256=$binSha"
                 )
 
                 fun initialize(useGpu: Boolean): Boolean = NativeBridge.initSuperRes(
@@ -1274,7 +1286,7 @@ open class CameraEngine(appContext: Context?) {
                     srInitialized = true
                     Log.i(
                         SR_TAG,
-                        "init succeeded backend=vulkan-requested scale=${SuperResModelSpec.SCALE} " +
+                        "ensureSuperResInitialized: ok=true backend=vulkan-requested scale=${SuperResModelSpec.SCALE} " +
                             "tile=${SuperResModelSpec.TILE_SIZE} overlap=${SuperResModelSpec.OVERLAP} " +
                             "elapsedMs=${(System.nanoTime() - initStartNs) / 1_000_000L}"
                     )
@@ -1287,7 +1299,8 @@ open class CameraEngine(appContext: Context?) {
                         srInitialized = true
                         Log.w(
                             SR_TAG,
-                            "CPU init succeeded after Vulkan failure; scale=${SuperResModelSpec.SCALE} " +
+                            "ensureSuperResInitialized: ok=true backend=cpu fallbackFrom=vulkan; " +
+                                "scale=${SuperResModelSpec.SCALE} " +
                                 "elapsedMs=${(System.nanoTime() - initStartNs) / 1_000_000L}"
                         )
                         null
@@ -1296,20 +1309,20 @@ open class CameraEngine(appContext: Context?) {
                             ?: "CPU NCNN initialization failed without details"
                         srInitialized = false
                         val reason = "Vulkan initialization failed: $gpuFailure; CPU initialization failed: $cpuFailure"
-                        Log.e(SR_TAG, "init fallback: $reason")
+                        Log.e(SR_TAG, "ensureSuperResInitialized: ok=false reason=$reason")
                         reason
                     }
                 }
             } catch (error: UnsatisfiedLinkError) {
                 srInitialized = false
                 val reason = "Native SR entry point unavailable: ${error.message ?: "link error"}"
-                Log.e(SR_TAG, "init fallback: $reason", error)
+                Log.e(SR_TAG, "ensureSuperResInitialized: ok=false reason=$reason", error)
                 reason
             } catch (error: Exception) {
                 srInitialized = false
                 val reason = "Model asset copy/verification or NCNN initialization failed: " +
                     (error.message ?: error.javaClass.simpleName)
-                Log.e(SR_TAG, "init fallback: $reason", error)
+                Log.e(SR_TAG, "ensureSuperResInitialized: ok=false reason=$reason", error)
                 reason
             }
         }
@@ -1318,14 +1331,19 @@ open class CameraEngine(appContext: Context?) {
     private fun copyAssetToFile(
         assetPath: String,
         dest: File,
-        expectedBytes: Long,
-        expectedSha256: String
+        expectedSizeHintBytes: Long,
+        expectedSha256: String,
+        expectedMagic: String? = null
     ): Pair<Long, String> {
         val ctx = context ?: throw IllegalStateException("No application context")
         val temp = File(dest.parentFile, "${dest.name}.tmp")
-        val digest = MessageDigest.getInstance("SHA-256")
         var copiedBytes = 0L
+        var cachedBytes = -1L
+        var actualSha256 = "unavailable"
+        var cachedSha256 = "unavailable"
+        var actualMagic = if (expectedMagic == null) "n/a" else "unavailable"
         try {
+            val digest = MessageDigest.getInstance("SHA-256")
             ctx.assets.open(assetPath).use { input ->
                 FileOutputStream(temp).use { output ->
                     val buffer = ByteArray(32 * 1024)
@@ -1339,15 +1357,30 @@ open class CameraEngine(appContext: Context?) {
                     }
                 }
             }
-            val actualSha256 = digest.digest().joinToString(separator = "") { byte ->
+            actualSha256 = digest.digest().joinToString(separator = "") { byte ->
                 "%02x".format(byte.toInt() and 0xff)
             }
-            check(copiedBytes == expectedBytes) {
-                "$assetPath size mismatch: expected=$expectedBytes actual=$copiedBytes"
+            if (expectedMagic != null) {
+                actualMagic = temp.bufferedReader(Charsets.US_ASCII).use {
+                    it.readLine()?.trim().orEmpty()
+                }
             }
-            check(actualSha256 == expectedSha256) {
-                "$assetPath SHA-256 mismatch: expected=$expectedSha256 actual=$actualSha256"
+
+            if (copiedBytes != expectedSizeHintBytes) {
+                Log.w(
+                    SR_TAG,
+                    "model asset size hint differs asset=$assetPath expectedSizeHint=$expectedSizeHintBytes " +
+                        "actualSize=$copiedBytes expectedSha256=$expectedSha256 actualSha256=$actualSha256; " +
+                        "SHA-256 is authoritative"
+                )
             }
+            check(actualSha256.equals(expectedSha256, ignoreCase = true)) {
+                "asset SHA-256 mismatch"
+            }
+            check(expectedMagic == null || actualMagic == expectedMagic) {
+                "model magic mismatch"
+            }
+
             if (dest.exists() && !dest.delete()) {
                 throw IllegalStateException("Could not replace cached model file ${dest.absolutePath}")
             }
@@ -1355,13 +1388,46 @@ open class CameraEngine(appContext: Context?) {
                 temp.copyTo(dest, overwrite = true)
                 check(temp.delete()) { "Could not remove temporary model file ${temp.absolutePath}" }
             }
-            check(dest.isFile && dest.length() == expectedBytes) {
-                "Cached model file was not written completely: ${dest.absolutePath}"
+            cachedBytes = if (dest.isFile) dest.length() else -1L
+            cachedSha256 = if (dest.isFile) sha256File(dest) else "missing"
+            check(cachedBytes == copiedBytes && cachedSha256 == actualSha256) {
+                "cached model copy differs from the verified asset"
             }
+            Log.i(
+                SR_TAG,
+                "model asset verified asset=$assetPath path=${dest.absolutePath} " +
+                    "expectedSizeHint=$expectedSizeHintBytes actualSize=$copiedBytes " +
+                    "expectedSha256=$expectedSha256 actualSha256=$actualSha256 " +
+                    "expectedMagic=${expectedMagic ?: "n/a"} actualMagic=$actualMagic"
+            )
             return copiedBytes to actualSha256
         } catch (error: Exception) {
             temp.delete()
+            Log.e(
+                SR_TAG,
+                "model asset validation failed asset=$assetPath " +
+                    "expectedSizeHint=$expectedSizeHintBytes actualSize=$copiedBytes cachedSize=$cachedBytes " +
+                    "expectedSha256=$expectedSha256 actualSha256=$actualSha256 cachedSha256=$cachedSha256 " +
+                    "expectedMagic=${expectedMagic ?: "n/a"} actualMagic=$actualMagic " +
+                    "reason=${error.message ?: error.javaClass.simpleName}",
+                error
+            )
             throw error
+        }
+    }
+
+    private fun sha256File(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buffer = ByteArray(32 * 1024)
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                if (read > 0) digest.update(buffer, 0, read)
+            }
+        }
+        return digest.digest().joinToString(separator = "") { byte ->
+            "%02x".format(byte.toInt() and 0xff)
         }
     }
 
@@ -1369,7 +1435,7 @@ open class CameraEngine(appContext: Context?) {
         if (!NativeBridge.isLoaded()) {
             val reason = "Native library/pipeline is not loaded before inference"
             srInitialized = false
-            Log.e(SR_TAG, "fallback: job=$jobId reason=$reason; keeping merged image")
+            Log.e(SR_TAG, "runSuperResolution: failed job=$jobId reason=$reason; keeping merged image")
             return SuperResAttempt(null, reason, 0L)
         }
         val startNs = System.nanoTime()
@@ -1381,13 +1447,13 @@ open class CameraEngine(appContext: Context?) {
             val elapsed = (System.nanoTime() - startNs) / 1_000_000L
             val reason = "Native SR entry point unavailable: ${error.message ?: "link error"}"
             srInitialized = false
-            Log.e(SR_TAG, "fallback: job=$jobId elapsedMs=$elapsed reason=$reason", error)
+            Log.e(SR_TAG, "runSuperResolution: failed job=$jobId elapsedMs=$elapsed reason=$reason", error)
             return SuperResAttempt(null, reason, elapsed)
         } catch (error: Exception) {
             val elapsed = (System.nanoTime() - startNs) / 1_000_000L
             val reason = "NCNN inference threw ${error.javaClass.simpleName}: ${error.message ?: "no detail"}"
             srInitialized = false
-            Log.e(SR_TAG, "fallback: job=$jobId elapsedMs=$elapsed reason=$reason", error)
+            Log.e(SR_TAG, "runSuperResolution: failed job=$jobId elapsedMs=$elapsed reason=$reason", error)
             return SuperResAttempt(null, reason, elapsed)
         }
         val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
@@ -1401,13 +1467,13 @@ open class CameraEngine(appContext: Context?) {
             }
             Log.e(
                 SR_TAG,
-                "fallback: job=$jobId elapsedMs=$elapsedMs reason=$reason; keeping merged image"
+                "runSuperResolution: failed job=$jobId elapsedMs=$elapsedMs reason=$reason; keeping merged image"
             )
             return SuperResAttempt(null, reason, elapsedMs)
         }
         Log.i(
             SR_TAG,
-            "inference complete job=$jobId backend=${result.backend} tiles=${result.tilesProcessed} " +
+            "runSuperResolution: completed job=$jobId backend=${result.backend} tiles=${result.tilesProcessed} " +
                 "totalMs=${result.totalMs} tileMs=${result.tileMs} wallMs=$elapsedMs"
         )
         return SuperResAttempt(result, null, elapsedMs)

@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -144,8 +145,35 @@ public:
         // passes this directory and the matching filenames through JNI.
         const std::string paramPath = modelDir + "/" + paramName;
         const std::string binPath = modelDir + "/" + binName;
-        if (net_.load(paramPath.c_str(), binPath.c_str()) != 0) {
-            error_ = "NCNN load failed: " + paramPath;
+        std::ifstream paramFile(paramPath, std::ios::binary);
+        if (!paramFile.is_open()) {
+            error_ = "could not open NCNN param file: " + paramPath;
+            return -1;
+        }
+        std::string paramMagic;
+        if (!std::getline(paramFile, paramMagic)) {
+            error_ = "could not read NCNN param magic (expected=7767517 actual=<empty>): " +
+                     paramPath;
+            return -1;
+        }
+        paramFile.close();
+        if (!paramMagic.empty() && paramMagic.back() == '\r') paramMagic.pop_back();
+        if (paramMagic != "7767517") {
+            error_ = "NCNN param magic mismatch: expected=7767517 actual=" +
+                     paramMagic + " path=" + paramPath;
+            return -1;
+        }
+
+        const int loadParamResult = net_.load_param(paramPath.c_str());
+        if (loadParamResult != 0) {
+            error_ = "NCNN load_param failed: path=" + paramPath +
+                     " result=" + std::to_string(loadParamResult);
+            return -1;
+        }
+        const int loadModelResult = net_.load_model(binPath.c_str());
+        if (loadModelResult != 0) {
+            error_ = "NCNN load_model failed: path=" + binPath +
+                     " result=" + std::to_string(loadModelResult);
             return -1;
         }
 
