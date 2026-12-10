@@ -87,12 +87,18 @@ public:
     // (including the single-best-frame fallback), -1 on invalid input/error.
     virtual int32_t alignAndMerge(int32_t jobId, AlignMergeResult& outResult) = 0;
 
-    // Retrieve the merged (or SR-enhanced) image as tightly-packed RGBA_8888.
-    // The job must have been processed by alignAndMerge() first.
-    virtual int32_t retrieveMergedBitmap(int32_t jobId,
-                                         std::vector<uint8_t>& outPixels,
-                                         int32_t& outWidth,
-                                         int32_t& outHeight) = 0;
+    // Query dimensions and copy the merged (or SR-enhanced) image directly
+    // into an Android Bitmap's RGBA_8888 pixel buffer. This avoids allocating
+    // a full-frame intermediate RGBA Mat/vector during export.
+    virtual int32_t getMergedBitmapDimensions(int32_t jobId,
+                                              int32_t& outWidth,
+                                              int32_t& outHeight) = 0;
+    virtual int32_t copyMergedBitmapRgba(int32_t jobId,
+                                         uint8_t* destination,
+                                         size_t destinationCapacity,
+                                         size_t destinationStride,
+                                         int32_t expectedWidth,
+                                         int32_t expectedHeight) = 0;
 
     // Initialise the optional SR engine. Returns 0 on success, -1 otherwise.
     virtual int32_t initSuperRes(const std::string& modelDir,

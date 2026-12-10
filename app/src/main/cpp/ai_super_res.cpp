@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <exception>
 #include <fstream>
@@ -75,7 +76,8 @@ inline float featherWeight(float d, float overlap) {
     return 0.5f - 0.5f * std::cos(kPi * t);
 }
 
-// Light CLAHE on the L channel of a BGR image.
+// Light CLAHE on the L channel of a BGR image. Reuse the Lab allocation for
+// the final BGR conversion to avoid another full-resolution 3-channel copy.
 cv::Mat applyClahe(const cv::Mat& bgr, float clip, int grid) {
     if (bgr.empty()) return bgr;
     cv::Mat lab;
@@ -87,20 +89,69 @@ cv::Mat applyClahe(const cv::Mat& bgr, float clip, int grid) {
     clahe->setTilesGridSize(cv::Size(grid, grid));
     clahe->apply(lightness, lightness);
     cv::insertChannel(lightness, lab, 0);
-    cv::Mat out;
-    cv::cvtColor(lab, out, cv::COLOR_Lab2BGR);
-    return out;
+    lightness.release();
+    cv::cvtColor(lab, lab, cv::COLOR_Lab2BGR);
+    return lab;
 }
 
 // Unsharp mask: out = img + amount * (img - blurred). Keep the operation in
-// 8-bit space so a large x4 output does not allocate full-frame float copies.
-cv::Mat applyUnsharp(const cv::Mat& bgr, float amount) {
+// 8-bit space and write back into the unique post-processing canvas so a
+// second full-resolution output copy is not retained.
+cv::Mat applyUnsharp(cv::Mat bgr, float amount) {
     if (bgr.empty() || amount <= 0.0f) return bgr;
     cv::Mat blur;
     cv::GaussianBlur(bgr, blur, cv::Size(0, 0), 1.0);
-    cv::Mat out;
-    cv::addWeighted(bgr, 1.0 + amount, blur, -amount, 0.0, out, CV_8U);
-    return out;
+    cv::addWeighted(bgr, 1.0 + amount, blur, -amount, 0.0, bgr, CV_8U);
+    return bgr;
+}
+
+cv::Size sharpnessComparisonSize(int width, int height) {
+    constexpr int kMaxEdge = 1024;
+    if (width <= 0 || height <= 0) return cv::Size();
+    const int longestEdge = std::max(width, height);
+    if (longestEdge <= kMaxEdge) return cv::Size(width, height);
+    const double ratio = static_cast<double>(kMaxEdge) / longestEdge;
+    return cv::Size(std::max(1, static_cast<int>(std::lround(width * ratio))),
+                    std::max(1, static_cast<int>(std::lround(height * ratio))));
+}
+
+// Measure both images at the same bounded comparison size. This is diagnostic
+// only: the original input remains untouched for tiled inference. CV_16S keeps
+// the Laplacian buffer smaller than a full-frame CV_32F/CV_64F allocation.
+double laplacianVarianceAtSize(const cv::Mat& bgr, const cv::Size& comparisonSize) {
+    try {
+        if (bgr.empty() || bgr.type() != CV_8UC3 ||
+            comparisonSize.width <= 0 || comparisonSize.height <= 0) {
+            return -1.0;
+        }
+        cv::Mat sampled;
+        if (bgr.size() == comparisonSize) sampled = bgr;
+        else cv::resize(bgr, sampled, comparisonSize, 0.0, 0.0, cv::INTER_AREA);
+        cv::Mat gray;
+        cv::cvtColor(sampled, gray, cv::COLOR_BGR2GRAY);
+        cv::Mat laplacian;
+        cv::Laplacian(gray, laplacian, CV_16S, 3);
+
+        const double count = static_cast<double>(laplacian.rows) * laplacian.cols;
+        if (count <= 0.0) return -1.0;
+        double sum = 0.0;
+        double sumSquares = 0.0;
+        for (int y = 0; y < laplacian.rows; ++y) {
+            const std::int16_t* row = laplacian.ptr<std::int16_t>(y);
+            for (int x = 0; x < laplacian.cols; ++x) {
+                const double value = row[x];
+                sum += value;
+                sumSquares += value * value;
+            }
+        }
+        const double mean = sum / count;
+        const double variance = std::max(0.0, sumSquares / count - mean * mean);
+        return std::isfinite(variance) ? variance : -1.0;
+    } catch (...) {
+        // A failed diagnostic must never turn an otherwise successful SR
+        // inference into a fallback or crash.
+        return -1.0;
+    }
 }
 
 }  // namespace
@@ -236,7 +287,7 @@ public:
         cv::Mat selfTestOutput;
         try {
             const cv::Mat selfTestInput = cv::Mat::zeros(64, 64, CV_8UC3);
-            selfTestOutput = runTile(selfTestInput);
+            selfTestOutput = runTile(selfTestInput, true);
         } catch (const std::exception& exception) {
             error_ = "64x64 NCNN self-test threw: " + std::string(exception.what());
             return -1;
@@ -306,6 +357,10 @@ public:
         }
 
         const double t0 = nowMs();
+        const cv::Size sharpnessSize =
+            sharpnessComparisonSize(inputBgr.cols, inputBgr.rows);
+        const double sharpnessBefore =
+            laplacianVarianceAtSize(inputBgr, sharpnessSize);
         const int tile = cfg.tileSize;
         const int overlap = cfg.overlap;
 
@@ -322,6 +377,9 @@ public:
 
         int tilesProcessed = 0;
         const int stride = std::max(1, tile - overlap);
+        SR_LOGI("tiled SR input=%dx%d scale=%d tile=%d overlap=%d stride=%d "
+                "preInferenceDownscale=false tensorInput=BGR_uint8->RGB_float_0_1",
+                inputBgr.cols, inputBgr.rows, cfg.scale, tile, overlap, stride);
         for (int y = 0; y < inputBgr.rows; y += stride) {
             for (int x = 0; x < inputBgr.cols; x += stride) {
                 const int x2 = std::min(x + tile, inputBgr.cols);
@@ -331,9 +389,13 @@ public:
                 if (tw <= 0 || th <= 0) continue;
 
                 cv::Mat tileIn = inputBgr(cv::Rect(x, y, tw, th));
-                cv::Mat tileOut = runTile(tileIn);
+                cv::Mat tileOut = runTile(tileIn, tilesProcessed == 0);
                 if (tileOut.empty()) {
                     res.error = error_.empty() ? "tile inference failed" : error_;
+                    return res;
+                }
+                if (tileOut.type() != CV_8UC3 || tileOut.cols <= 0 || tileOut.rows <= 0) {
+                    res.error = "NCNN tile output must be a non-empty CV_8UC3 BGR image";
                     return res;
                 }
 
@@ -367,9 +429,17 @@ public:
                 }
                 const int ox = x * scale;
                 const int oy = y * scale;
-                // Clamp: the last tile may overshoot if the model pads.
-                if (ox + tow > accum.cols || oy + toh > accum.rows) {
-                    continue;
+                // Every output tile must fit the configured-scale canvas.
+                // Silently skipping an edge tile would leave incomplete output.
+                if (ox < 0 || oy < 0 || ox > accum.cols - tow ||
+                    oy > accum.rows - toh) {
+                    res.error = "tile output exceeds stitched canvas at input offset=" +
+                                std::to_string(x) + "," + std::to_string(y) +
+                                " tileOutput=" + std::to_string(tow) + "x" +
+                                std::to_string(toh) + " canvas=" +
+                                std::to_string(accum.cols) + "x" +
+                                std::to_string(accum.rows);
+                    return res;
                 }
 
                 // Feather weights for this tile's overlap region.
@@ -437,6 +507,17 @@ public:
             res.error = "no tile produced output";
             return res;
         }
+        for (int rowIndex = 0; rowIndex < weight.rows; ++rowIndex) {
+            const float* row = weight.ptr<float>(rowIndex);
+            for (int column = 0; column < weight.cols; ++column) {
+                if (!(row[column] > 0.0f) || !std::isfinite(row[column])) {
+                    res.error = "tile blend left an uncovered/invalid output pixel at " +
+                                std::to_string(column) + "," +
+                                std::to_string(rowIndex);
+                    return res;
+                }
+            }
+        }
         weight.release();
 
         // --- Post-processing ------------------------------------------------
@@ -451,6 +532,16 @@ public:
         res.postMs = nowMs() - t2;
 
         res.output = std::move(post);
+        const double sharpnessAfter =
+            laplacianVarianceAtSize(res.output, sharpnessSize);
+        const double sharpnessRatio = sharpnessBefore > 0.0
+            ? sharpnessAfter / sharpnessBefore : -1.0;
+        SR_LOGI("sharpness comparison input=%dx%d output=%dx%d comparison=%dx%d "
+                "laplacianVarianceBefore=%.4f laplacianVarianceAfter=%.4f "
+                "afterBeforeRatio=%.4f comparisonOnlyResize=true inferenceInputUnscaled=true",
+                inputBgr.cols, inputBgr.rows, res.output.cols, res.output.rows,
+                sharpnessSize.width, sharpnessSize.height,
+                sharpnessBefore, sharpnessAfter, sharpnessRatio);
         res.ok = true;
         res.totalMs = nowMs() - t0;
         res.tilesProcessed = tilesProcessed;
@@ -484,7 +575,7 @@ private:
     //     we let ncnn do the conversion instead of indexing by hand.
     //   * from_pixels() emits 0..255 floats; super-resolution models almost
     //     always want 0..1, hence the scale below.
-    cv::Mat runTile(const cv::Mat& tileIn) {
+    cv::Mat runTile(const cv::Mat& tileIn, bool logTensorContract = false) {
         const int w = tileIn.cols;
         const int h = tileIn.rows;
         if (tileIn.type() != CV_8UC3 || w <= 0 || h <= 0) {
@@ -495,33 +586,79 @@ private:
         // BGR uint8 -> RGB float, 0..255, planar inside ncnn.
         ncnn::Mat in = ncnn::Mat::from_pixels(
             tileIn.data, ncnn::Mat::PIXEL_BGR2RGB, w, h);
-        if (in.empty()) {
-            error_ = "NCNN could not convert the input tile to a tensor";
+        if (in.empty() || in.dims != 3 || in.w != w || in.h != h ||
+            in.c != 3 || in.elempack != 1) {
+            error_ = "NCNN input tensor must be planar RGB with shape WxHx3";
             return cv::Mat();
         }
-        in *= 1.0f / 255.0f;  // normalise to [0, 1]
+        in *= 1.0f / 255.0f;  // normalise from [0, 255] to [0, 1]
+        if (logTensorContract) {
+            SR_LOGI("tensor input blob=%s source=BGR_uint8 shape=%dx%dx3 "
+                    "layout=planar_RGB normalization=divide_by_255 range=[0,1]",
+                    inputName_.c_str(), w, h);
+        }
 
         ncnn::Extractor ex = net_.create_extractor();
-        if (ex.input(inputName_.c_str(), in) != 0) {
-            error_ = "input failed for blob " + inputName_;
+        const int inputResult = ex.input(inputName_.c_str(), in);
+        if (inputResult != 0) {
+            error_ = "input failed for blob " + inputName_ +
+                     " result=" + std::to_string(inputResult);
             return cv::Mat();
         }
         ncnn::Mat out;
-        if (ex.extract(outputName_.c_str(), out) != 0 || out.empty()) {
-            error_ = "extract failed for blob " + outputName_;
+        const int extractResult = ex.extract(outputName_.c_str(), out);
+        if (extractResult != 0 || out.empty()) {
+            error_ = "extract failed for blob " + outputName_ +
+                     " result=" + std::to_string(extractResult);
             return cv::Mat();
         }
-        // Models disagree on output range: some emit [0,1], some [0,255].
-        // Peek at the maximum magnitude and scale up only when clearly 0..1.
+        if (out.dims != 3 || out.w <= 0 || out.h <= 0 || out.c != 3 ||
+            out.elempack != 1) {
+            error_ = "NCNN output blob " + outputName_ +
+                     " must be planar RGB with exactly 3 channels; actual shape=" +
+                     std::to_string(out.w) + "x" + std::to_string(out.h) + "x" +
+                     std::to_string(out.c) + " dims=" + std::to_string(out.dims) +
+                     " elempack=" + std::to_string(out.elempack);
+            return cv::Mat();
+        }
+        if (static_cast<size_t>(out.w) >
+            std::numeric_limits<size_t>::max() / static_cast<size_t>(out.h)) {
+            error_ = "NCNN output tensor dimensions overflow";
+            return cv::Mat();
+        }
+        const size_t elementsPerChannel =
+            static_cast<size_t>(out.w) * static_cast<size_t>(out.h);
+        float minimum = std::numeric_limits<float>::infinity();
+        float maximum = -std::numeric_limits<float>::infinity();
         float peak = 0.0f;
         for (int q = 0; q < out.c; ++q) {
-            const float* p = out.channel(q);
-            for (int i = 0; i < out.w * out.h; ++i) {
-                const float a = std::fabs(p[i]);
-                if (a > peak) peak = a;
+            const float* channel = out.channel(q);
+            if (!channel) {
+                error_ = "NCNN output blob has a null channel buffer";
+                return cv::Mat();
+            }
+            for (size_t i = 0; i < elementsPerChannel; ++i) {
+                const float value = channel[i];
+                if (!std::isfinite(value)) {
+                    error_ = "NCNN output blob contains NaN or infinity";
+                    return cv::Mat();
+                }
+                minimum = std::min(minimum, value);
+                maximum = std::max(maximum, value);
+                peak = std::max(peak, std::fabs(value));
             }
         }
-        if (peak <= 2.0f) out *= 255.0f;
+        // The bundled Real-ESRGAN graph usually emits normalized [0,1]
+        // floats; keep support for models producing direct [0,255] pixels.
+        const bool scaleUnitOutputToByte = peak <= 2.0f;
+        if (scaleUnitOutputToByte) out *= 255.0f;
+        if (logTensorContract) {
+            SR_LOGI("tensor output blob=%s shape=%dx%dx%d layout=planar_RGB "
+                    "finite=true sourceRange=[%.6f,%.6f] normalization=%s "
+                    "pixelConversion=RGB_to_BGR",
+                    outputName_.c_str(), out.w, out.h, out.c, minimum, maximum,
+                    scaleUnitOutputToByte ? "multiply_by_255" : "direct_0_255");
+        }
 
         // to_pixels() clamps to 0..255 and handles planar->packed plus the
         // RGB->BGR swap in one call.

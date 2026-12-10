@@ -14,7 +14,9 @@
 #include <string>
 #include <vector>
 #include <atomic>
+#include <cstdint>
 #include <cstring>
+#include <limits>
 #include <mutex>
 
 #include "burst_pipeline.h"
@@ -77,11 +79,13 @@ jlong Java_com_magiccam_native_NativeBridge_nativeGetBufferAddress(
     clearJniException(self, env);
     if (!buffer) return 0L;
     auto* address = static_cast<uint8_t*>(env->GetDirectBufferAddress(buffer));
-    if (!address) return 0L;
+    const jlong capacity = env->GetDirectBufferCapacity(buffer);
+    if (!address || capacity <= 0) return 0L;
 
     // GetDirectBufferAddress returns the start of the direct buffer region;
     // honor its current position so the pointer and Kotlin remaining() length
-    // describe the same byte range.
+    // describe the same byte range. Validate the offset against JNI's direct
+    // buffer capacity before doing pointer arithmetic.
     jclass bufferClass = env->GetObjectClass(buffer);
     if (!bufferClass) {
         if (env->ExceptionCheck()) env->ExceptionClear();
@@ -95,11 +99,11 @@ jlong Java_com_magiccam_native_NativeBridge_nativeGetBufferAddress(
     }
     const jint position = env->CallIntMethod(buffer, positionMethod);
     env->DeleteLocalRef(bufferClass);
-    if (env->ExceptionCheck() || position < 0) {
+    if (env->ExceptionCheck() || position < 0 || position >= capacity) {
         if (env->ExceptionCheck()) env->ExceptionClear();
         return 0L;
     }
-    return reinterpret_cast<jlong>(address + position);
+    return reinterpret_cast<jlong>(address + static_cast<size_t>(position));
 }
 
 jint Java_com_magiccam_native_NativeBridge_nativeSubmitBurst(
@@ -113,7 +117,9 @@ jint Java_com_magiccam_native_NativeBridge_nativeSubmitBurst(
     jlongArray timestampsNs) {
     clearJniException(self, env);
     (void)ptr;
-    if (frameCount <= 0 || !yPtrs || !uPtrs || !vPtrs || !yStrides ||
+    if (frameCount <= 0 || frameCount > 16 || width <= 0 || height <= 0 ||
+        (width & 1) != 0 || (height & 1) != 0 ||
+        !yPtrs || !uPtrs || !vPtrs || !yStrides ||
         !yPixelStrides || !uStrides || !uPixelStrides || !vStrides ||
         !vPixelStrides || !yLengths || !uLengths || !vLengths || !timestampsNs) {
         return -1;
@@ -240,8 +246,13 @@ jlong Java_com_magiccam_native_NativeBridge_nativeBitmapToHandle(
         if (auto* p = pipeline()) p->setError("AndroidBitmap_getInfo failed");
         return 0L;
     }
-    if (info.format != ANDROID_BITMAP_FORMAT_RGBA_8888) {
-        // Convert to 8888 first via a temp copy.
+    if (info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 || info.width == 0 ||
+        info.height == 0 ||
+        info.width > static_cast<uint32_t>(std::numeric_limits<int32_t>::max()) ||
+        info.height > static_cast<uint32_t>(std::numeric_limits<int32_t>::max()) ||
+        info.stride > static_cast<uint32_t>(std::numeric_limits<int32_t>::max()) ||
+        static_cast<uint64_t>(info.stride) < static_cast<uint64_t>(info.width) * 4) {
+        if (auto* p = pipeline()) p->setError("bitmap must be valid RGBA_8888 with a safe row stride");
         return 0L;
     }
 
@@ -459,34 +470,35 @@ jobject Java_com_magiccam_native_NativeBridge_nativeRetrieveMergedBitmap(
                             "bitmap retrieval failed job=%d reason=%s",
                             jobId, reason.c_str());
     };
-    std::vector<uint8_t> pixels;
-    int32_t w = 0, h = 0;
-    const int32_t rc = p->retrieveMergedBitmap(jobId, pixels, w, h);
-    if (rc != 0 || w <= 0 || h <= 0 || pixels.empty()) {
-        if (env->ExceptionCheck()) env->ExceptionClear();
-        const std::string reason = p->lastError().empty()
-            ? "native pipeline returned an empty merged bitmap" : p->lastError();
-        logBitmapFailure(reason);
+    const auto lastErrorOr = [p](const char* fallback) {
+        const std::string error = p->lastError();
+        return error.empty() ? std::string(fallback) : error;
+    };
+
+    int32_t width = 0;
+    int32_t height = 0;
+    if (p->getMergedBitmapDimensions(jobId, width, height) != 0 ||
+        width <= 0 || height <= 0 ||
+        static_cast<size_t>(width) > std::numeric_limits<size_t>::max() / 4) {
+        logBitmapFailure(lastErrorOr("native pipeline returned invalid bitmap dimensions"));
         return nullptr;
     }
+    const size_t rowBytes = static_cast<size_t>(width) * 4;
 
-    // --- Create an empty ARGB_8888 Bitmap, then fill it via lockPixels ----
-    // createBitmap(IIILandroid/graphics/Bitmap$Config;) is the only way to
-    // allocate uninitialised pixels from JNI; we then write through
-    // AndroidBitmap_lockPixels and honour AndroidBitmapInfo.stride, which is
-    // frequently != width*4 on real devices (row alignment).
+    // Allocate only the final Android bitmap. The native pipeline writes
+    // BGR->RGBA directly into its locked pixels; no full-frame RGBA Mat or
+    // vector is created alongside it.
     jclass bitmapCls = env->FindClass("android/graphics/Bitmap");
     if (!bitmapCls) {
-        env->ExceptionClear();
+        if (env->ExceptionCheck()) env->ExceptionClear();
         logBitmapFailure("could not resolve android.graphics.Bitmap");
         return nullptr;
     }
-
     jmethodID createMethod = env->GetStaticMethodID(
         bitmapCls, "createBitmap",
         "(IILandroid/graphics/Bitmap$Config;)Landroid/graphics/Bitmap;");
     if (!createMethod) {
-        env->ExceptionClear();
+        if (env->ExceptionCheck()) env->ExceptionClear();
         env->DeleteLocalRef(bitmapCls);
         logBitmapFailure("could not resolve Bitmap.createBitmap");
         return nullptr;
@@ -494,7 +506,7 @@ jobject Java_com_magiccam_native_NativeBridge_nativeRetrieveMergedBitmap(
 
     jclass configCls = env->FindClass("android/graphics/Bitmap$Config");
     if (!configCls) {
-        env->ExceptionClear();
+        if (env->ExceptionCheck()) env->ExceptionClear();
         env->DeleteLocalRef(bitmapCls);
         logBitmapFailure("could not resolve Bitmap.Config");
         return nullptr;
@@ -502,70 +514,72 @@ jobject Java_com_magiccam_native_NativeBridge_nativeRetrieveMergedBitmap(
     jfieldID argbField = env->GetStaticFieldID(
         configCls, "ARGB_8888", "Landroid/graphics/Bitmap$Config;");
     if (!argbField) {
-        env->ExceptionClear();
-        env->DeleteLocalRef(configCls); env->DeleteLocalRef(bitmapCls);
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->DeleteLocalRef(configCls);
+        env->DeleteLocalRef(bitmapCls);
         logBitmapFailure("could not resolve Bitmap.Config.ARGB_8888");
         return nullptr;
     }
     jobject config = env->GetStaticObjectField(configCls, argbField);
-    if (!config) {
-        env->ExceptionClear();
-        env->DeleteLocalRef(configCls); env->DeleteLocalRef(bitmapCls);
+    if (!config || env->ExceptionCheck()) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        if (config) env->DeleteLocalRef(config);
+        env->DeleteLocalRef(configCls);
+        env->DeleteLocalRef(bitmapCls);
         logBitmapFailure("could not read Bitmap.Config.ARGB_8888");
         return nullptr;
     }
 
-    jobject bitmap = env->CallStaticObjectMethod(bitmapCls, createMethod, w, h, config);
+    jobject bitmap = env->CallStaticObjectMethod(bitmapCls, createMethod,
+                                                  width, height, config);
     env->DeleteLocalRef(config);
     env->DeleteLocalRef(configCls);
     env->DeleteLocalRef(bitmapCls);
     if (!bitmap || env->ExceptionCheck()) {
-        const std::string reason = "Bitmap allocation failed (possible memory pressure/OOM)";
-        env->ExceptionClear();
+        if (env->ExceptionCheck()) env->ExceptionClear();
         if (bitmap) env->DeleteLocalRef(bitmap);
-        logBitmapFailure(reason);
+        logBitmapFailure("Android Bitmap allocation failed (memory pressure/OOM possible)");
         return nullptr;
     }
 
-    AndroidBitmapInfo info;
-    if (AndroidBitmap_getInfo(env, bitmap, &info) < 0 ||
-        info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
-        static_cast<int32_t>(info.width) != w ||
-        static_cast<int32_t>(info.height) != h) {
-        env->ExceptionClear();
+    AndroidBitmapInfo info{};
+    const int infoResult = AndroidBitmap_getInfo(env, bitmap, &info);
+    if (infoResult < 0 || info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+        info.width != static_cast<uint32_t>(width) ||
+        info.height != static_cast<uint32_t>(height) ||
+        static_cast<size_t>(info.stride) < rowBytes || info.stride == 0 ||
+        static_cast<size_t>(height) >
+            std::numeric_limits<size_t>::max() / static_cast<size_t>(info.stride)) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
         env->DeleteLocalRef(bitmap);
-        logBitmapFailure("Android Bitmap info/format did not match the native SR output");
+        logBitmapFailure("Android Bitmap info/format/stride did not match native output");
         return nullptr;
     }
+    const size_t destinationStride = static_cast<size_t>(info.stride);
+    const size_t destinationCapacity = destinationStride * static_cast<size_t>(height);
 
-    void* dstPixels = nullptr;
-    if (AndroidBitmap_lockPixels(env, bitmap, &dstPixels) < 0 || !dstPixels) {
-        env->ExceptionClear();
+    void* destination = nullptr;
+    if (AndroidBitmap_lockPixels(env, bitmap, &destination) < 0 || !destination) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
         env->DeleteLocalRef(bitmap);
         logBitmapFailure("AndroidBitmap_lockPixels failed");
         return nullptr;
     }
 
-    // Row-by-row copy: honour both the source stride (pixels is tightly
-    // packed RGBA at w*4) and the destination stride reported by Android.
-    auto* dst = static_cast<uint8_t*>(dstPixels);
-    const uint8_t* src = pixels.data();
-    const size_t srcStride = static_cast<size_t>(w) * 4;
-    const size_t dstStride = static_cast<size_t>(info.stride);
-    for (int32_t y = 0; y < h; ++y) {
-        std::memcpy(dst + y * dstStride, src + static_cast<size_t>(y) * srcStride,
-                    srcStride);
-    }
-
-    AndroidBitmap_unlockPixels(env, bitmap);
-
-    if (env->ExceptionCheck()) {
-        env->ExceptionClear();
+    const int32_t copyResult = p->copyMergedBitmapRgba(
+        jobId, static_cast<uint8_t*>(destination), destinationCapacity,
+        destinationStride, width, height);
+    const int32_t unlockResult = AndroidBitmap_unlockPixels(env, bitmap);
+    if (copyResult != 0 || unlockResult < 0 || env->ExceptionCheck()) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        const std::string reason = copyResult != 0
+            ? lastErrorOr("native pixel copy failed")
+            : (unlockResult < 0 ? "AndroidBitmap_unlockPixels failed"
+                                : "exception after copying native pixels");
         env->DeleteLocalRef(bitmap);
-        logBitmapFailure("exception after copying pixels into the Android Bitmap");
+        logBitmapFailure(reason);
         return nullptr;
     }
     return bitmap;
 }
-
 }  // extern "C"

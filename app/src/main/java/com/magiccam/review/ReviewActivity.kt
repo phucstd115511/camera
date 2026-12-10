@@ -54,7 +54,13 @@ import com.magiccam.ui.theme.ZoomForgeTheme
 import com.magiccam.util.applyExifOrientation
 import com.magiccam.util.exifRotationDegrees
 import java.io.File
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -70,11 +76,14 @@ class ReviewActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_RESULT = "extra_result"
-        /** Caps each decoded image at about 36 MiB in ARGB_8888. */
-        const val MAX_DECODE_EDGE = 3072
+        /** Caps each decoded preview at about 16 MiB in ARGB_8888. */
+        const val MAX_DECODE_EDGE = 2048
+        private const val TAG = "MAGICCAM_SR"
     }
 
+    @Volatile private var saveOperationActive = false
     private var pendingSavePermissionResult: ((Boolean) -> Unit)? = null
+    private data class SaveOutcome(val success: Boolean, val reason: String? = null)
     private var savePermissionPending = false
     private lateinit var requestLegacyStoragePermission: ActivityResultLauncher<String>
 
@@ -115,8 +124,7 @@ class ReviewActivity : ComponentActivity() {
                 ReviewContent(
                     result = result,
                     onBack = { finish() },
-                    onShare = {
-                        val path = result.enhancedPath.ifBlank { result.sourcePath }
+                    onShare = { path ->
                         val file = File(path)
                         if (path.isBlank() || !file.isFile) {
                             Toast.makeText(
@@ -126,6 +134,10 @@ class ReviewActivity : ComponentActivity() {
                             ).show()
                         } else {
                             try {
+                                Log.i(
+                                    TAG,
+                                    "review share path=${file.name} bytes=${file.length()}"
+                                )
                                 val uri = FileProvider.getUriForFile(
                                     context,
                                     "${context.packageName}.fileprovider",
@@ -141,8 +153,8 @@ class ReviewActivity : ComponentActivity() {
                                         getString(R.string.review_share)
                                     )
                                 )
-                            } catch (error: Exception) {
-                                Log.e("ZoomForge/Review", "Share failed", error)
+                            } catch (error: Throwable) {
+                                Log.e(TAG, "Share failed: ${error.message ?: error.javaClass.simpleName}", error)
                                 Toast.makeText(
                                     this@ReviewActivity,
                                     R.string.review_share_failed,
@@ -151,34 +163,70 @@ class ReviewActivity : ComponentActivity() {
                             }
                         }
                     },
-                    onSave = {
+                    onSave = { path ->
                         if (!saved && !saving && !savePermissionPending) {
-                            val path = result.enhancedPath.ifBlank { result.sourcePath }
-                            if (path.isBlank() || !File(path).isFile) {
+                            val file = File(path)
+                            if (path.isBlank() || !file.isFile) {
                                 Toast.makeText(
                                     this@ReviewActivity,
                                     R.string.review_file_missing,
                                     Toast.LENGTH_SHORT
                                 ).show()
                             } else {
-                                val save = {
+                                val save: () -> Unit = {
                                     saving = true
-                                    lifecycleScope.launch {
-                                        val success = withContext(Dispatchers.IO) {
-                                            if (result.mediaStoreUri.isNotBlank()) {
-                                                replaceMediaStorePhoto(result.mediaStoreUri, path)
-                                            } else {
-                                                saveToMediaStore(path)
+                                    saveOperationActive = true
+                                    lifecycleScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                                        var outcome = SaveOutcome(false, "save did not complete")
+                                        try {
+                                            outcome = withContext(Dispatchers.IO + NonCancellable) {
+                                                val dimensions = readImageDimensions(path)
+                                                Log.i(
+                                                    TAG,
+                                                    "review save start path=${file.name} dimensions=${dimensions?.first}x${dimensions?.second} " +
+                                                        "bytes=${file.length()} target=${if (result.mediaStoreUri.isBlank()) "new-item" else "existing-item"}"
+                                                )
+                                                val selectedAiResult = result.enhancedPath.isNotBlank() &&
+                                                    path == result.enhancedPath
+                                                if (selectedAiResult || result.mediaStoreUri.isBlank()) {
+                                                    // Write AI output as a new item; never truncate the
+                                                    // ordinary CameraX still that is already in MediaStore.
+                                                    saveToMediaStore(path)
+                                                } else {
+                                                    Log.i(
+                                                        TAG,
+                                                        "ordinary photo already saved uri=${result.mediaStoreUri}; " +
+                                                            "no overwrite needed"
+                                                    )
+                                                    SaveOutcome(true)
+                                                }
                                             }
+                                        } catch (error: CancellationException) {
+                                            throw error
+                                        } catch (error: Throwable) {
+                                            outcome = SaveOutcome(
+                                                false,
+                                                error.message?.takeIf(String::isNotBlank)
+                                                    ?: error.javaClass.simpleName
+                                            )
+                                            Log.e(TAG, "Save failed: ${outcome.reason}", error)
+                                        } finally {
+                                            saveOperationActive = false
+                                            if (isFinishing) cleanupCaptureFiles()
                                         }
-                                        saving = false
-                                        saved = success
-                                        if (!success) {
-                                            Toast.makeText(
-                                                this@ReviewActivity,
-                                                R.string.review_save_failed,
-                                                Toast.LENGTH_SHORT
-                                            ).show()
+                                        if (!isFinishing && !isDestroyed) {
+                                            saving = false
+                                            saved = outcome.success
+                                            if (!outcome.success) {
+                                                Toast.makeText(
+                                                    this@ReviewActivity,
+                                                    getString(
+                                                        R.string.review_save_failed_reason,
+                                                        outcome.reason ?: "unknown error"
+                                                    ),
+                                                    Toast.LENGTH_LONG
+                                                ).show()
+                                            }
                                         }
                                     }
                                 }
@@ -213,42 +261,6 @@ class ReviewActivity : ComponentActivity() {
         }
     }
 
-    /** Replaces the camera's existing MediaStore item with the chosen review result. */
-    private fun replaceMediaStorePhoto(uriString: String, path: String): Boolean {
-        val source = File(path)
-        if (!source.isFile) return false
-        return try {
-            val uri = Uri.parse(uriString)
-            val output = contentResolver.openOutputStream(uri, "wt")
-                ?: throw IllegalStateException("Could not open captured photo")
-            output.use { stream -> source.inputStream().use { it.copyTo(stream) } }
-            if (Build.VERSION.SDK_INT >= 29) {
-                contentResolver.update(
-                    uri,
-                    ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },
-                    null,
-                    null
-                )
-            }
-            runCatching {
-                contentResolver.update(
-                    uri,
-                    ContentValues().apply {
-                        put(MediaStore.Images.Media.ORIENTATION, exifRotationDegrees(path))
-                    },
-                    null,
-                    null
-                )
-            }.onFailure { error ->
-                Log.w("ZoomForge/Review", "Could not update photo orientation metadata", error)
-            }
-            true
-        } catch (error: Exception) {
-            Log.e("ZoomForge/Review", "Could not update captured photo", error)
-            false
-        }
-    }
-
     @Suppress("DEPRECATION")
     private fun legacyPicturesPath(displayName: String): String {
         val directory = File(
@@ -262,9 +274,9 @@ class ReviewActivity : ComponentActivity() {
     }
 
     /** Copies the result into the public Pictures/TenApp collection. */
-    private fun saveToMediaStore(path: String): Boolean {
+    private fun saveToMediaStore(path: String): SaveOutcome {
         val source = File(path)
-        if (!source.isFile) return false
+        if (!source.isFile) return SaveOutcome(false, "selected image file is missing")
 
         val displayName = "ZoomForge_${System.currentTimeMillis()}.jpg"
         val values = ContentValues().apply {
@@ -306,39 +318,69 @@ class ReviewActivity : ComponentActivity() {
                     null
                 )
             }.onFailure { error ->
-                Log.w("ZoomForge/Review", "Could not update saved photo orientation metadata", error)
+                Log.w(TAG, "Could not update saved photo orientation metadata", error)
             }
-            true
-        } catch (error: Exception) {
-            Log.e("ZoomForge/Review", "Save failed", error)
+            val dimensions = readImageDimensions(path)
+            val dimensionsLabel = dimensions?.let { "${it.first}x${it.second}" } ?: "unknown"
+            Log.i(
+                TAG,
+                "review save completed path=${source.name} dimensions=$dimensionsLabel " +
+                    "bytes=${source.length()} uri=$insertedUri"
+            )
+            SaveOutcome(true)
+        } catch (error: Throwable) {
+            val reason = error.message?.takeIf(String::isNotBlank) ?: error.javaClass.simpleName
+            Log.e(TAG, "Could not save photo: $reason", error)
             uri?.let { insertedUri ->
                 runCatching { contentResolver.delete(insertedUri, null, null) }
+                    .onFailure { deleteError ->
+                        Log.e(TAG, "Could not remove incomplete MediaStore photo", deleteError)
+                    }
             }
-            false
+            SaveOutcome(false, reason)
         }
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        // Retain the capture files across a configuration change; remove them
-        // when this review screen is actually dismissed.
-        if (isFinishing) {
-            runCatching {
-                cacheDir.listFiles { file ->
-                    file.isFile && file.name.startsWith("magiccam_") &&
-                        file.extension.equals("jpg", ignoreCase = true)
-                }?.forEach { it.delete() }
+        // Do not remove a source file while a save is reading it. The save
+        // coroutine performs this cleanup after its non-cancellable copy ends.
+        if (isFinishing && !saveOperationActive) cleanupCaptureFiles()
+    }
+
+    private fun cleanupCaptureFiles() {
+        runCatching {
+            cacheDir.listFiles { file ->
+                file.isFile && file.name.startsWith("magiccam_") &&
+                    file.extension.equals("jpg", ignoreCase = true)
+            }?.forEach { file ->
+                if (!file.delete()) Log.w(TAG, "Could not delete temporary capture ${file.name}")
             }
+        }.onFailure { error ->
+            Log.w(TAG, "Could not clean up temporary capture files", error)
         }
     }
 }
+
+private const val REVIEW_TAG = "MAGICCAM_SR"
+
+private data class PreviewDecode(
+    val bitmap: Bitmap? = null,
+    val loading: Boolean = true,
+    val sourceWidth: Int = 0,
+    val sourceHeight: Int = 0,
+    val sampleSize: Int = 1,
+    val displayWidth: Int = 0,
+    val displayHeight: Int = 0,
+    val error: String? = null
+)
 
 @Composable
 private fun ReviewContent(
     result: CaptureResult,
     onBack: () -> Unit,
-    onShare: () -> Unit,
-    onSave: () -> Unit,
+    onShare: (String) -> Unit,
+    onSave: (String) -> Unit,
     saved: Boolean,
     saving: Boolean
 ) {
@@ -348,13 +390,22 @@ private fun ReviewContent(
 
     val before = rememberDecode(result.sourcePath)
     val after = rememberDecode(result.enhancedPath)
-    val comparing = before != null && after != null
-    val shown = after ?: before
+    val beforeBitmap = before.bitmap
+    val afterBitmap = after.bitmap
+    val comparing = beforeBitmap != null && afterBitmap != null
+    val shown = afterBitmap ?: beforeBitmap
+    // If enhanced preview decoding fails or is still in progress, all actions
+    // use the ordinary image rather than exporting an unviewable AI file.
+    val selectedPath = if (afterBitmap != null && result.enhancedPath.isNotBlank()) {
+        result.enhancedPath
+    } else {
+        result.sourcePath
+    }
 
-    DisposableEffect(before, after) {
+    DisposableEffect(beforeBitmap, afterBitmap) {
         onDispose {
-            if (before !== after) before?.recycle()
-            after?.recycle()
+            if (beforeBitmap !== afterBitmap) beforeBitmap?.recycle()
+            afterBitmap?.recycle()
         }
     }
 
@@ -406,7 +457,7 @@ private fun ReviewContent(
                             .clipToFraction(split)
                     ) {
                         Image(
-                            bitmap = before.asImageBitmap(),
+                            bitmap = beforeBitmap!!.asImageBitmap(),
                             contentDescription = null,
                             contentScale = ContentScale.Fit,
                             modifier = Modifier
@@ -427,9 +478,11 @@ private fun ReviewContent(
         TopBar(onBack = onBack)
         InfoPanel(
             result = result,
-            hasEnhanced = after != null,
-            onShare = onShare,
-            onSave = onSave,
+            hasEnhanced = afterBitmap != null,
+            enhancedLoading = after.loading,
+            enhancedDecodeError = after.error,
+            onShare = { onShare(selectedPath) },
+            onSave = { onSave(selectedPath) },
             saved = saved,
             saving = saving,
             modifier = Modifier.align(Alignment.BottomCenter)
@@ -437,25 +490,66 @@ private fun ReviewContent(
     }
 }
 
-/** Decode each JPEG off the main thread and cap the longest bitmap edge. */
+/** Decode off the UI thread and free a late bitmap if this Activity leaves. */
 @Composable
-private fun rememberDecode(path: String): Bitmap? {
-    val decoded by produceState<Bitmap?>(initialValue = null, key1 = path) {
-        value = withContext(Dispatchers.IO) { decodeCapped(path) }
+private fun rememberDecode(path: String): PreviewDecode {
+    val decoded by produceState(
+        initialValue = PreviewDecode(loading = path.isNotBlank()),
+        key1 = path
+    ) {
+        val producerJob = currentCoroutineContext()[Job]
+        var result: PreviewDecode? = null
+        try {
+            result = if (path.isBlank()) {
+                PreviewDecode(loading = false, error = "image path is empty")
+            } else {
+                withContext(Dispatchers.IO + NonCancellable) { decodeCapped(path) }
+            }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Throwable) {
+            result = PreviewDecode(
+                loading = false,
+                error = error.message?.takeIf(String::isNotBlank)
+                    ?: error.javaClass.simpleName
+            )
+            Log.e(REVIEW_TAG, "Review decode failed path=$path reason=${result?.error}", error)
+        } finally {
+            val completed = result ?: PreviewDecode(
+                loading = false,
+                error = "preview decode was interrupted"
+            )
+            if (producerJob?.isActive == true) value = completed
+            else completed.bitmap?.let { if (!it.isRecycled) it.recycle() }
+        }
     }
     return decoded
 }
 
-private fun decodeCapped(path: String): Bitmap? {
-    if (path.isBlank()) return null
-    return runCatching {
+private fun decodeCapped(path: String): PreviewDecode {
+    var decodedBitmap: Bitmap? = null
+    var sourceWidth = 0
+    var sourceHeight = 0
+    var sample = 1
+    try {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(path, bounds)
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+        sourceWidth = bounds.outWidth
+        sourceHeight = bounds.outHeight
+        if (sourceWidth <= 0 || sourceHeight <= 0) {
+            val reason = "image bounds are invalid or unreadable"
+            Log.e(REVIEW_TAG, "review decode failed path=$path source=${sourceWidth}x$sourceHeight reason=$reason")
+            return PreviewDecode(
+                loading = false,
+                sourceWidth = sourceWidth,
+                sourceHeight = sourceHeight,
+                error = reason
+            )
+        }
 
-        val longestEdge = maxOf(bounds.outWidth, bounds.outHeight)
-        var sample = 1
-        while (longestEdge / sample > ReviewActivity.MAX_DECODE_EDGE &&
+        val longestEdge = maxOf(sourceWidth, sourceHeight)
+        while ((longestEdge.toLong() + sample.toLong() - 1L) / sample >
+            ReviewActivity.MAX_DECODE_EDGE.toLong() &&
             sample <= Int.MAX_VALUE / 2
         ) {
             sample *= 2
@@ -465,16 +559,74 @@ private fun decodeCapped(path: String): Bitmap? {
             BitmapFactory.Options().apply {
                 inSampleSize = sample
                 inPreferredConfig = Bitmap.Config.ARGB_8888
+                inScaled = false
             }
-        ) ?: return@runCatching null
-        val orientation = runCatching {
-            android.media.ExifInterface(path).getAttributeInt(
-                android.media.ExifInterface.TAG_ORIENTATION,
-                android.media.ExifInterface.ORIENTATION_NORMAL
+        ) ?: throw IllegalStateException("BitmapFactory returned no preview bitmap")
+        decodedBitmap = decoded
+
+        if (maxOf(decoded.width, decoded.height) > ReviewActivity.MAX_DECODE_EDGE) {
+            throw IllegalStateException(
+                "decoded preview edge ${maxOf(decoded.width, decoded.height)} exceeds " +
+                    ReviewActivity.MAX_DECODE_EDGE
             )
-        }.getOrDefault(android.media.ExifInterface.ORIENTATION_NORMAL)
-        applyExifOrientation(decoded, orientation)
-    }.getOrNull()
+        }
+        val orientation = android.media.ExifInterface(path).getAttributeInt(
+            android.media.ExifInterface.TAG_ORIENTATION,
+            android.media.ExifInterface.ORIENTATION_NORMAL
+        )
+        val oriented = applyExifOrientation(decoded, orientation)
+        decodedBitmap = oriented
+        val displayWidth = oriented.width
+        val displayHeight = oriented.height
+        Log.i(
+            REVIEW_TAG,
+            "review preview decoded path=${File(path).name} source=${sourceWidth}x$sourceHeight " +
+                "sample=$sample decoded=${oriented.width}x${oriented.height} " +
+                "display=${displayWidth}x${displayHeight} bytes=${oriented.byteCount} " +
+                "maxEdge=${ReviewActivity.MAX_DECODE_EDGE} exifOrientation=$orientation"
+        )
+        return PreviewDecode(
+            bitmap = oriented,
+            loading = false,
+            sourceWidth = sourceWidth,
+            sourceHeight = sourceHeight,
+            sampleSize = sample,
+            displayWidth = displayWidth,
+            displayHeight = displayHeight
+        )
+    } catch (error: Throwable) {
+        decodedBitmap?.let { if (!it.isRecycled) it.recycle() }
+        val reason = error.message?.takeIf(String::isNotBlank) ?: error.javaClass.simpleName
+        Log.e(
+            REVIEW_TAG,
+            "review decode failed path=$path source=${sourceWidth}x$sourceHeight " +
+                "sample=$sample reason=$reason",
+            error
+        )
+        return PreviewDecode(
+            loading = false,
+            sourceWidth = sourceWidth,
+            sourceHeight = sourceHeight,
+            sampleSize = sample,
+            error = reason
+        )
+    }
+}
+
+private fun readImageDimensions(path: String): Pair<Int, Int>? {
+    if (path.isBlank()) return null
+    return try {
+        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(path, options)
+        if (options.outWidth > 0 && options.outHeight > 0) {
+            options.outWidth to options.outHeight
+        } else {
+            null
+        }
+    } catch (error: Throwable) {
+        Log.w(REVIEW_TAG, "Could not read JPEG bounds path=$path", error)
+        null
+    }
 }
 
 /** Clips drawing to the left `fraction` of the layout bounds. */
@@ -559,6 +711,8 @@ private fun TopBar(onBack: () -> Unit) {
 private fun InfoPanel(
     result: CaptureResult,
     hasEnhanced: Boolean,
+    enhancedLoading: Boolean,
+    enhancedDecodeError: String?,
     onShare: () -> Unit,
     onSave: () -> Unit,
     saved: Boolean,
@@ -611,6 +765,10 @@ private fun InfoPanel(
                     result.srFallbackReason
                 )
                 result.enhancedPath.isBlank() -> stringResource(R.string.review_ai_not_applied)
+                !hasEnhanced && !enhancedLoading -> stringResource(
+                    R.string.review_ai_preview_failed,
+                    enhancedDecodeError ?: "could not decode the enhanced preview"
+                )
                 else -> null
             }
             aiFallbackMessage?.let { message ->

@@ -27,11 +27,13 @@
     <string name="review_save">Save</string>
     <string name="review_saving">Saving…</string>
     <string name="review_save_failed">Could not save the photo. Check storage permission and available space.</string>
+    <string name="review_save_failed_reason">Could not save the photo: %1$s</string>
     <string name="review_share_failed">Could not share the photo.</string>
     <string name="review_file_missing">The photo file is no longer available.</string>
     <string name="review_timings_full">Merge %1$d ms · AI %2$d ms · Total %3$d ms</string>
-    <string name="review_ai_fallback">Saved without AI enhancement. The original or burst-merged photo is shown. Reason: %1$s</string>
-    <string name="review_ai_not_applied">Saved without AI enhancement; showing the original or burst-merged photo.</string>
+    <string name="review_ai_fallback">AI error: %1$s. Showing the ordinary photo; it remains available.</string>
+    <string name="review_ai_preview_failed">AI error: %1$s. The ordinary photo is shown and will be saved instead.</string>
+    <string name="review_ai_not_applied">AI enhancement was not applied; showing the ordinary photo.</string>
     <string name="review_saved">Saved</string>
     <string name="review_processing_ms">Processing %d ms</string>
     <string name="review_frames_used">Frames used: %d</string>
