@@ -10,6 +10,7 @@
 
 #include <jni.h>
 #include <android/bitmap.h>
+#include <android/log.h>
 #include <string>
 #include <vector>
 #include <atomic>
@@ -75,59 +76,112 @@ jlong Java_com_magiccam_native_NativeBridge_nativeGetBufferAddress(
     JNIEnv* env, jobject self, jobject buffer) {
     clearJniException(self, env);
     if (!buffer) return 0L;
-    void* addr = env->GetDirectBufferAddress(buffer);
-    return reinterpret_cast<jlong>(addr);
+    auto* address = static_cast<uint8_t*>(env->GetDirectBufferAddress(buffer));
+    if (!address) return 0L;
+
+    // GetDirectBufferAddress returns the start of the direct buffer region;
+    // honor its current position so the pointer and Kotlin remaining() length
+    // describe the same byte range.
+    jclass bufferClass = env->GetObjectClass(buffer);
+    if (!bufferClass) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return 0L;
+    }
+    const jmethodID positionMethod = env->GetMethodID(bufferClass, "position", "()I");
+    if (!positionMethod) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->DeleteLocalRef(bufferClass);
+        return 0L;
+    }
+    const jint position = env->CallIntMethod(buffer, positionMethod);
+    env->DeleteLocalRef(bufferClass);
+    if (env->ExceptionCheck() || position < 0) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return 0L;
+    }
+    return reinterpret_cast<jlong>(address + position);
 }
 
 jint Java_com_magiccam_native_NativeBridge_nativeSubmitBurst(
     JNIEnv* env, jobject self, jlong ptr,
     jint width, jint height, jint frameCount,
-    jobjectArray yPtrs, jobjectArray uPtrs, jobjectArray vPtrs,
-    jobjectArray yStrides, jobjectArray uvStrides) {
+    jlongArray yPtrs, jlongArray uPtrs, jlongArray vPtrs,
+    jintArray yStrides, jintArray yPixelStrides,
+    jintArray uStrides, jintArray uPixelStrides,
+    jintArray vStrides, jintArray vPixelStrides,
+    jlongArray yLengths, jlongArray uLengths, jlongArray vLengths,
+    jlongArray timestampsNs) {
     clearJniException(self, env);
     (void)ptr;
-    if (frameCount <= 0) return -1;
+    if (frameCount <= 0 || !yPtrs || !uPtrs || !vPtrs || !yStrides ||
+        !yPixelStrides || !uStrides || !uPixelStrides || !vStrides ||
+        !vPixelStrides || !yLengths || !uLengths || !vLengths || !timestampsNs) {
+        return -1;
+    }
+
+    const auto arrayLengthMatches = [env, frameCount](jarray array) {
+        return array && env->GetArrayLength(array) == frameCount;
+    };
+    if (!arrayLengthMatches(yPtrs) || !arrayLengthMatches(uPtrs) ||
+        !arrayLengthMatches(vPtrs) || !arrayLengthMatches(yStrides) ||
+        !arrayLengthMatches(yPixelStrides) || !arrayLengthMatches(uStrides) ||
+        !arrayLengthMatches(uPixelStrides) || !arrayLengthMatches(vStrides) ||
+        !arrayLengthMatches(vPixelStrides) || !arrayLengthMatches(yLengths) ||
+        !arrayLengthMatches(uLengths) || !arrayLengthMatches(vLengths) ||
+        !arrayLengthMatches(timestampsNs)) {
+        return -1;
+    }
 
     auto* p = pipeline();
     if (!p) return -1;
 
+    std::vector<jlong> yAddresses(frameCount), uAddresses(frameCount), vAddresses(frameCount);
+    std::vector<jlong> yBytes(frameCount), uBytes(frameCount), vBytes(frameCount);
+    std::vector<jlong> timestamps(frameCount);
+    std::vector<jint> yRows(frameCount), yPixels(frameCount);
+    std::vector<jint> uRows(frameCount), uPixels(frameCount);
+    std::vector<jint> vRows(frameCount), vPixels(frameCount);
+
+    env->GetLongArrayRegion(yPtrs, 0, frameCount, yAddresses.data());
+    env->GetLongArrayRegion(uPtrs, 0, frameCount, uAddresses.data());
+    env->GetLongArrayRegion(vPtrs, 0, frameCount, vAddresses.data());
+    env->GetIntArrayRegion(yStrides, 0, frameCount, yRows.data());
+    env->GetIntArrayRegion(yPixelStrides, 0, frameCount, yPixels.data());
+    env->GetIntArrayRegion(uStrides, 0, frameCount, uRows.data());
+    env->GetIntArrayRegion(uPixelStrides, 0, frameCount, uPixels.data());
+    env->GetIntArrayRegion(vStrides, 0, frameCount, vRows.data());
+    env->GetIntArrayRegion(vPixelStrides, 0, frameCount, vPixels.data());
+    env->GetLongArrayRegion(yLengths, 0, frameCount, yBytes.data());
+    env->GetLongArrayRegion(uLengths, 0, frameCount, uBytes.data());
+    env->GetLongArrayRegion(vLengths, 0, frameCount, vBytes.data());
+    env->GetLongArrayRegion(timestampsNs, 0, frameCount, timestamps.data());
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return -1;
+    }
+
     std::vector<zoomforge::BurstFrameRef> frames;
-    frames.reserve(frameCount);
-
-    // JNI has no per-element array getter; pull each array once.
-    // (Get<T>ArrayRegion is the only bulk/piecewise read available.)
-    std::vector<jlong> yv(frameCount), uv(frameCount), vv(frameCount);
-    std::vector<jint> ys(frameCount), uvs(frameCount);
-    env->GetLongArrayRegion(reinterpret_cast<jlongArray>(yPtrs), 0, frameCount, yv.data());
-    env->GetLongArrayRegion(reinterpret_cast<jlongArray>(uPtrs), 0, frameCount, uv.data());
-    env->GetLongArrayRegion(reinterpret_cast<jlongArray>(vPtrs), 0, frameCount, vv.data());
-    env->GetIntArrayRegion(reinterpret_cast<jintArray>(yStrides), 0, frameCount, ys.data());
-    env->GetIntArrayRegion(reinterpret_cast<jintArray>(uvStrides), 0, frameCount, uvs.data());
-    if (env->ExceptionCheck()) {
-        env->ExceptionClear();
-        return -1;
-    }
-
+    frames.reserve(static_cast<size_t>(frameCount));
     for (jint i = 0; i < frameCount; ++i) {
-        const jlong yVal = yv[i];
-        const jlong uVal = uv[i];
-        const jlong vVal = vv[i];
-        const jint yStride = ys[i];
-        const jint uvStride = uvs[i];
-
-        zoomforge::BurstFrameRef f;
-        f.yPlane = reinterpret_cast<const uint8_t*>(yVal);
-        f.uPlane = reinterpret_cast<const uint8_t*>(uVal);
-        f.vPlane = reinterpret_cast<const uint8_t*>(vVal);
-        f.yStride = yStride;
-        f.uvStride = uvStride;
-        f.timestampNs = 0;
-        frames.push_back(f);
-    }
-
-    if (env->ExceptionCheck()) {
-        env->ExceptionClear();
-        return -1;
+        if (yAddresses[i] == 0 || uAddresses[i] == 0 || vAddresses[i] == 0 ||
+            yBytes[i] <= 0 || uBytes[i] <= 0 || vBytes[i] <= 0) {
+            return -1;
+        }
+        zoomforge::BurstFrameRef frame;
+        frame.yPlane = reinterpret_cast<const uint8_t*>(yAddresses[i]);
+        frame.uPlane = reinterpret_cast<const uint8_t*>(uAddresses[i]);
+        frame.vPlane = reinterpret_cast<const uint8_t*>(vAddresses[i]);
+        frame.yStride = yRows[i];
+        frame.yPixelStride = yPixels[i];
+        frame.uStride = uRows[i];
+        frame.uPixelStride = uPixels[i];
+        frame.vStride = vRows[i];
+        frame.vPixelStride = vPixels[i];
+        frame.yBytes = static_cast<size_t>(yBytes[i]);
+        frame.uBytes = static_cast<size_t>(uBytes[i]);
+        frame.vBytes = static_cast<size_t>(vBytes[i]);
+        frame.timestampNs = timestamps[i];
+        frames.push_back(frame);
     }
 
     return p->submitBurst(width, height, frames);
@@ -147,8 +201,9 @@ jobject Java_com_magiccam_native_NativeBridge_nativeAlignAndMerge(
 
     zoomforge::AlignMergeResult result;
     const int32_t rc = p->alignAndMerge(jobId, result);
-    if (rc != 0 && result.fallbackReason == 2) {
-        // Genuine failure (no job, no frames): signal via null.
+    if (rc != 0) {
+        // Any nonzero status is a hard failure; do not surface the default
+        // result struct as if a merge had completed.
         return nullptr;
     }
 
@@ -273,6 +328,15 @@ jint Java_com_magiccam_native_NativeBridge_nativeInitSuperRes(
     }
 
     const int32_t rc = p->initSuperRes(md, pn, bn, cfg);
+    if (rc == 0) {
+        __android_log_print(ANDROID_LOG_INFO, "MagicCam/Native",
+                            "SR init succeeded: %s (scale=%d tile=%d overlap=%d)",
+                            pn, cfg.scale, cfg.tileSize, cfg.overlap);
+    } else {
+        const std::string reason = p->lastError();
+        __android_log_print(ANDROID_LOG_ERROR, "MagicCam/Native",
+                            "SR init failed: %s", reason.c_str());
+    }
     env->ReleaseStringUTFChars(modelDir, md);
     env->ReleaseStringUTFChars(paramName, pn);
     env->ReleaseStringUTFChars(binName, bn);
@@ -295,21 +359,12 @@ jobject Java_com_magiccam_native_NativeBridge_nativeRunSuperResolution(
     auto* p = pipeline();
     if (!p) return nullptr;
 
-    zoomforge::SuperResConfig cfg;
-    // Defaults; the engine was initialised with the real config in
-    // nativeInitSuperRes. Re-read the stored config if available.
-    cfg.scale = 2;
-    cfg.tileSize = 256;
-    cfg.overlap = 32;
-    cfg.numThreads = 4;
-    cfg.useGpu = true;
-    cfg.claheClip = 2.0f;
-    cfg.claheGrid = 8;
-    cfg.sharpenAmount = 0.35f;
-
     zoomforge::SuperResResult result;
-    const int32_t rc = p->runSuperResolution(jobId, cfg, result);
+    const int32_t rc = p->runSuperResolution(jobId, result);
     if (rc != 0 && !result.ok) {
+        const std::string reason = !result.error.empty() ? result.error : p->lastError();
+        __android_log_print(ANDROID_LOG_ERROR, "MagicCam/Native",
+                            "SR inference failed: %s", reason.c_str());
         if (env->ExceptionCheck()) env->ExceptionClear();
         return nullptr;
     }

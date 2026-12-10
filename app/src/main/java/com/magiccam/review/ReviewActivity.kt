@@ -2,14 +2,21 @@ package com.magiccam.review
 
 import android.content.ContentValues
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
+import android.util.Log
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.lifecycle.lifecycleScope
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -36,6 +43,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -44,6 +52,9 @@ import com.magiccam.R
 import com.magiccam.domain.CaptureResult
 import com.magiccam.ui.theme.ZoomForgeTheme
 import java.io.File
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Review screen: draggable Before/After divider (merged vs. AI-enhanced),
@@ -57,12 +68,25 @@ class ReviewActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_RESULT = "extra_result"
-        /** Longest decoded edge. Keeps a 4x SR result well under ~50 MB. */
-        const val MAX_DECODE_EDGE = 4096
+        /** Caps each decoded image at about 36 MiB in ARGB_8888. */
+        const val MAX_DECODE_EDGE = 3072
     }
+
+    private var pendingSavePermissionResult: ((Boolean) -> Unit)? = null
+    private var savePermissionPending = false
+    private lateinit var requestLegacyStoragePermission: ActivityResultLauncher<String>
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        requestLegacyStoragePermission = registerForActivityResult(
+            ActivityResultContracts.RequestPermission()
+        ) { granted ->
+            savePermissionPending = false
+            val callback = pendingSavePermissionResult
+            pendingSavePermissionResult = null
+            callback?.invoke(granted)
+        }
+
         WindowCompat.setDecorFitsSystemWindows(window, false)
         WindowInsetsControllerCompat(window, window.decorView).apply {
             hide(WindowInsetsCompat.Type.systemBars())
@@ -84,18 +108,26 @@ class ReviewActivity : ComponentActivity() {
         setContent {
             ZoomForgeTheme {
                 var saved by remember { mutableStateOf(false) }
+                var saving by remember { mutableStateOf(false) }
                 val context = LocalContext.current
                 ReviewContent(
                     result = result,
                     onBack = { finish() },
                     onShare = {
                         val path = result.enhancedPath.ifBlank { result.sourcePath }
-                        if (path.isNotBlank()) {
-                            runCatching {
+                        val file = File(path)
+                        if (path.isBlank() || !file.isFile) {
+                            Toast.makeText(
+                                this@ReviewActivity,
+                                R.string.review_file_missing,
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        } else {
+                            try {
                                 val uri = FileProvider.getUriForFile(
                                     context,
                                     "${context.packageName}.fileprovider",
-                                    File(path)
+                                    file
                                 )
                                 context.startActivity(
                                     Intent.createChooser(
@@ -104,52 +136,131 @@ class ReviewActivity : ComponentActivity() {
                                             putExtra(Intent.EXTRA_STREAM, uri)
                                             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                         },
-                                        null
+                                        getString(R.string.review_share)
                                     )
                                 )
+                            } catch (error: Exception) {
+                                Log.e("ZoomForge/Review", "Share failed", error)
+                                Toast.makeText(
+                                    this@ReviewActivity,
+                                    R.string.review_share_failed,
+                                    Toast.LENGTH_SHORT
+                                ).show()
                             }
                         }
                     },
                     onSave = {
-                        val path = result.enhancedPath.ifBlank { result.sourcePath }
-                        if (path.isNotBlank()) {
-                            saveToMediaStore(path)
-                            saved = true
+                        if (!saved && !saving && !savePermissionPending) {
+                            val path = result.enhancedPath.ifBlank { result.sourcePath }
+                            if (path.isBlank() || !File(path).isFile) {
+                                Toast.makeText(
+                                    this@ReviewActivity,
+                                    R.string.review_file_missing,
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            } else {
+                                val save = {
+                                    saving = true
+                                    lifecycleScope.launch {
+                                        val success = withContext(Dispatchers.IO) {
+                                            saveToMediaStore(path)
+                                        }
+                                        saving = false
+                                        saved = success
+                                        if (!success) {
+                                            Toast.makeText(
+                                                this@ReviewActivity,
+                                                R.string.review_save_failed,
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
+                                    }
+                                }
+                                val needsLegacyPermission = Build.VERSION.SDK_INT < 29 &&
+                                    ContextCompat.checkSelfPermission(
+                                        this@ReviewActivity,
+                                        android.Manifest.permission.WRITE_EXTERNAL_STORAGE
+                                    ) != PackageManager.PERMISSION_GRANTED
+                                if (needsLegacyPermission) {
+                                    savePermissionPending = true
+                                    pendingSavePermissionResult = { granted ->
+                                        if (granted) save()
+                                        else Toast.makeText(
+                                            this@ReviewActivity,
+                                            R.string.review_save_failed,
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                    requestLegacyStoragePermission.launch(
+                                        android.Manifest.permission.WRITE_EXTERNAL_STORAGE
+                                    )
+                                } else {
+                                    save()
+                                }
+                            }
                         }
                     },
-                    saved = saved
+                    saved = saved,
+                    saving = saving
                 )
             }
         }
     }
 
-    /** Copies the result into the public Pictures/MagicCam collection. */
-    private fun saveToMediaStore(path: String) {
+    /** Copies the result into the public Pictures/ZoomForge Cam collection. */
+    private fun saveToMediaStore(path: String): Boolean {
+        val source = File(path)
+        if (!source.isFile) return false
+
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME,
-                "MagicCam_${System.currentTimeMillis()}.jpg")
+                "ZoomForge_${System.currentTimeMillis()}.jpg")
             put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
             if (Build.VERSION.SDK_INT >= 29) {
                 put(MediaStore.Images.Media.RELATIVE_PATH,
-                    "${Environment.DIRECTORY_PICTURES}/MagicCam")
+                    "${Environment.DIRECTORY_PICTURES}/ZoomForge Cam")
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
         }
-        runCatching {
-            val uri = contentResolver.insert(
+
+        var uri: Uri? = null
+        return try {
+            val insertedUri = contentResolver.insert(
                 MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values
-            ) ?: return
-            contentResolver.openOutputStream(uri)?.use { out ->
-                File(path).inputStream().use { it.copyTo(out) }
+            ) ?: throw IllegalStateException("MediaStore insert returned no URI")
+            uri = insertedUri
+            val output = contentResolver.openOutputStream(insertedUri, "w")
+                ?: throw IllegalStateException("Could not open MediaStore output stream")
+            output.use { stream -> source.inputStream().use { it.copyTo(stream) } }
+            if (Build.VERSION.SDK_INT >= 29) {
+                val publish = ContentValues().apply {
+                    put(MediaStore.MediaColumns.IS_PENDING, 0)
+                }
+                if (contentResolver.update(insertedUri, publish, null, null) <= 0) {
+                    throw IllegalStateException("Could not publish saved photo")
+                }
             }
+            true
+        } catch (error: Exception) {
+            Log.e("ZoomForge/Review", "Save failed", error)
+            uri?.let { insertedUri ->
+                runCatching { contentResolver.delete(insertedUri, null, null) }
+            }
+            false
         }
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        // Temp captures are ours to clean up; saved copies live in MediaStore.
-        runCatching {
-            cacheDir.listFiles { f -> f.name.startsWith("magiccam_") }
-                ?.forEach { it.delete() }
+        // Retain the capture files across a configuration change; remove them
+        // when this review screen is actually dismissed.
+        if (isFinishing) {
+            runCatching {
+                cacheDir.listFiles { file ->
+                    file.isFile && file.name.startsWith("magiccam_") &&
+                        file.extension.equals("jpg", ignoreCase = true)
+                }?.forEach { it.delete() }
+            }
         }
     }
 }
@@ -160,7 +271,8 @@ private fun ReviewContent(
     onBack: () -> Unit,
     onShare: () -> Unit,
     onSave: () -> Unit,
-    saved: Boolean
+    saved: Boolean,
+    saving: Boolean
 ) {
     var split by remember { mutableFloatStateOf(0.5f) }
     var scale by remember { mutableFloatStateOf(1f) }
@@ -251,18 +363,20 @@ private fun ReviewContent(
             onShare = onShare,
             onSave = onSave,
             saved = saved,
+            saving = saving,
             modifier = Modifier.align(Alignment.BottomCenter)
         )
     }
 }
 
-/**
- * Decodes a JPEG with power-of-two downsampling.
- * shortcut: whole-file decode, one image at a time — fine for a review screen,
- * stream tiles if the pipeline ever produces >100 MP output.
- */
+/** Decode each JPEG off the main thread and cap the longest bitmap edge. */
 @Composable
-private fun rememberDecode(path: String): Bitmap? = remember(path) { decodeCapped(path) }
+private fun rememberDecode(path: String): Bitmap? {
+    val decoded by produceState<Bitmap?>(initialValue = null, key1 = path) {
+        value = withContext(Dispatchers.IO) { decodeCapped(path) }
+    }
+    return decoded
+}
 
 private fun decodeCapped(path: String): Bitmap? {
     if (path.isBlank()) return null
@@ -270,10 +384,14 @@ private fun decodeCapped(path: String): Bitmap? {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(path, bounds)
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+
+        val longestEdge = maxOf(bounds.outWidth, bounds.outHeight)
         var sample = 1
-        while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >=
-            ReviewActivity.MAX_DECODE_EDGE
-        ) sample *= 2
+        while (longestEdge / sample > ReviewActivity.MAX_DECODE_EDGE &&
+            sample <= Int.MAX_VALUE / 2
+        ) {
+            sample *= 2
+        }
         BitmapFactory.decodeFile(
             path,
             BitmapFactory.Options().apply {
@@ -316,6 +434,8 @@ private fun BoxScope.DividerHandle(split: Float, onSplit: (Float) -> Unit) {
         // BoxWithConstraintsScope is not a Density, so resolve dp->px from
         // LocalDensity; pointerInput has no Density of its own either.
         val halfTargetPx = with(LocalDensity.current) { 28.dp.toPx() }
+        val latestX = rememberUpdatedState(x)
+        val latestOnSplit = rememberUpdatedState(onSplit)
         Box(
             Modifier
                 .fillMaxHeight()
@@ -329,12 +449,14 @@ private fun BoxScope.DividerHandle(split: Float, onSplit: (Float) -> Unit) {
                 .width(56.dp)
                 .offset { IntOffset((x - halfTargetPx).toInt(), 0) }
                 .pointerInput(widthPx, halfTargetPx) {
-                    // change.position is relative to this 56dp target, so add
-                    // its left edge back to get a frame-relative fraction.
-                    val leftEdge = x - halfTargetPx
+                    // Read the latest split without restarting the gesture
+                    // detector on every drag update.
                     detectDragGestures { change, _ ->
-                        onSplit(((change.position.x + leftEdge) / widthPx)
-                            .coerceIn(0.02f, 0.98f))
+                        val leftEdge = latestX.value - halfTargetPx
+                        latestOnSplit.value(
+                            ((change.position.x + leftEdge) / widthPx)
+                                .coerceIn(0.02f, 0.98f)
+                        )
                     }
                 }
         )
@@ -365,6 +487,7 @@ private fun InfoPanel(
     onShare: () -> Unit,
     onSave: () -> Unit,
     saved: Boolean,
+    saving: Boolean,
     modifier: Modifier = Modifier
 ) {
     Card(
@@ -416,12 +539,15 @@ private fun InfoPanel(
                 }
                 OutlinedButton(
                     onClick = onSave,
-                    enabled = !saved,
+                    enabled = !saved && !saving,
                     modifier = Modifier.weight(1f)
                 ) {
                     Text(
-                        if (saved) stringResource(R.string.review_saved)
-                        else stringResource(R.string.review_save)
+                        when {
+                            saved -> stringResource(R.string.review_saved)
+                            saving -> stringResource(R.string.review_saving)
+                            else -> stringResource(R.string.review_save)
+                        }
                     )
                 }
             }

@@ -13,13 +13,13 @@ import android.util.Log
  *   - Byte buffers handed over are owned by native for the duration of the call.
  *   - Handles are 64-bit opaque values; 0L means "invalid".
  *
- * Phase 2 adds `alignAndMerge()` which consumes a stored burst job and
- * returns a 4-element Object array: [framesUsed, fallback, totalMs, error].
+ * Phase 2 `alignAndMerge()` consumes a stored burst job and returns a
+ * 4-element Object array: [framesUsed, fallback, totalMs, error].
  */
 object NativeBridge {
 
     private const val TAG = "MagicCam/Native"
-    private var loaded = false
+    @Volatile private var loaded = false
     @Volatile private var nativePtr: Long = 0L
 
     // ---- lifecycle --------------------------------------------------------
@@ -48,31 +48,60 @@ object NativeBridge {
      * Hands a burst of YUV_420_888 frames to native for later align/merge/AI.
      * Returns a job id (>=0) on success, -1 on failure.
      *
-     * Each frame is described by [width], [height], [yStride], [uvStride],
-     * [yBuffer], [uBuffer], [vBuffer] (direct ByteBuffers, no copy).
+     * Each frame carries direct plane buffers plus independent row/pixel
+     * strides and lengths. JNI copies all required bytes before returning.
      */
     fun submitBurst(
         width: Int,
         height: Int,
         frames: List<BurstFrame>
     ): Int {
-        if (!isLoaded()) return -1
+        if (!isLoaded() || width <= 0 || height <= 0 || frames.isEmpty()) return -1
+        if (frames.any { frame ->
+                !frame.yBuffer.isDirect || !frame.uBuffer.isDirect || !frame.vBuffer.isDirect ||
+                    frame.yBuffer.remaining() <= 0 || frame.uBuffer.remaining() <= 0 ||
+                    frame.vBuffer.remaining() <= 0
+            }) return -1
+
         val n = frames.size
         val yPtrs = LongArray(n)
         val uPtrs = LongArray(n)
         val vPtrs = LongArray(n)
         val yStrides = IntArray(n)
-        val uvStrides = IntArray(n)
-        frames.forEachIndexed { i, f ->
-            yPtrs[i] = nativeGetBufferAddress(f.yBuffer)
-            uPtrs[i] = nativeGetBufferAddress(f.uBuffer)
-            vPtrs[i] = nativeGetBufferAddress(f.vBuffer)
-            yStrides[i] = f.yStride
-            uvStrides[i] = f.uvStride
+        val yPixelStrides = IntArray(n)
+        val uStrides = IntArray(n)
+        val uPixelStrides = IntArray(n)
+        val vStrides = IntArray(n)
+        val vPixelStrides = IntArray(n)
+        val yLengths = LongArray(n)
+        val uLengths = LongArray(n)
+        val vLengths = LongArray(n)
+        val timestampsNs = LongArray(n)
+        frames.forEachIndexed { i, frame ->
+            yPtrs[i] = nativeGetBufferAddress(frame.yBuffer)
+            uPtrs[i] = nativeGetBufferAddress(frame.uBuffer)
+            vPtrs[i] = nativeGetBufferAddress(frame.vBuffer)
+            yStrides[i] = frame.yStride
+            yPixelStrides[i] = frame.yPixelStride
+            uStrides[i] = frame.uStride
+            uPixelStrides[i] = frame.uPixelStride
+            vStrides[i] = frame.vStride
+            vPixelStrides[i] = frame.vPixelStride
+            yLengths[i] = frame.yBuffer.remaining().toLong()
+            uLengths[i] = frame.uBuffer.remaining().toLong()
+            vLengths[i] = frame.vBuffer.remaining().toLong()
+            timestampsNs[i] = frame.timestampNs
+        }
+        if (yPtrs.any { it == 0L } || uPtrs.any { it == 0L } || vPtrs.any { it == 0L }) {
+            return -1
         }
         return nativeSubmitBurst(
             nativePtr, width, height, n,
-            yPtrs, uPtrs, vPtrs, yStrides, uvStrides
+            yPtrs, uPtrs, vPtrs,
+            yStrides, yPixelStrides,
+            uStrides, uPixelStrides,
+            vStrides, vPixelStrides,
+            yLengths, uLengths, vLengths, timestampsNs
         )
     }
 
@@ -190,7 +219,11 @@ object NativeBridge {
     private external fun nativeSubmitBurst(
         ptr: Long, width: Int, height: Int, frameCount: Int,
         yPtrs: LongArray, uPtrs: LongArray, vPtrs: LongArray,
-        yStrides: IntArray, uvStrides: IntArray
+        yStrides: IntArray, yPixelStrides: IntArray,
+        uStrides: IntArray, uPixelStrides: IntArray,
+        vStrides: IntArray, vPixelStrides: IntArray,
+        yLengths: LongArray, uLengths: LongArray, vLengths: LongArray,
+        timestampsNs: LongArray
     ): Int
     private external fun nativeAlignAndMerge(ptr: Long, jobId: Int): Array<Any>?
     private external fun nativeBitmapToHandle(ptr: Long, bitmap: Bitmap): Long
@@ -207,13 +240,20 @@ object NativeBridge {
     private external fun nativeShutdownSuperRes(ptr: Long)
 }
 
-/** A single frame of a burst, carrying direct ByteBuffers for Y/U/V. */
+/**
+ * A YUV_420_888 frame. Plane buffers must remain valid until submitBurst()
+ * returns because JNI copies their contents synchronously.
+ */
 data class BurstFrame(
     val yBuffer: java.nio.ByteBuffer,
     val uBuffer: java.nio.ByteBuffer,
     val vBuffer: java.nio.ByteBuffer,
     val yStride: Int,
-    val uvStride: Int,
+    val yPixelStride: Int,
+    val uStride: Int,
+    val uPixelStride: Int,
+    val vStride: Int,
+    val vPixelStride: Int,
     val timestampNs: Long
 )
 

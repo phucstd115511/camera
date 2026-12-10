@@ -3,22 +3,21 @@
 // Algorithm:
 //   1. Convert each YUV_420_888 frame to BGR.
 //   2. Compute sharpness (Laplacian variance) per frame; pick sharpest as ref.
-//   3. Estimate a 2D Euclidean transform (translation + rotation + scale) from
-//      each other frame to the reference using Enhanced Correlation Coefficient
-//      (cv::findTransformECC, MOTION_EUCLIDEAN). Sub-pixel, robust to hand shake.
-//   4. Reject bad alignments (huge translation, degenerate determinant).
-//   5. Weighted-average merge: weight = sharpness * confidence, per-pixel valid
-//      mask so black warp borders never pollute the average.
-//   6. Fallback: if < 2 frames align, return the sharpest single frame.
+//   3. Estimate a 2D Euclidean transform from each frame to the reference using
+//      Enhanced Correlation Coefficient (cv::findTransformECC).
+//   4. Reject implausible alignments and ignore frames too blurry to help.
+//   5. Merge valid pixels using sharpness/ECC weights, normalised per pixel.
+//   6. Fall back to the sharpest frame if fewer than two frames align.
 //
-// All functions are pure C++ (no JNI, no Android deps) so they are directly
-// unit-testable on the host.
+// All functions are pure C++ (no JNI or Android dependencies), so they can be
+// unit-tested on the host when OpenCV is installed.
 
 #pragma once
 
+#include <cstdint>
 #include <opencv2/core.hpp>
-#include <vector>
 #include <string>
+#include <vector>
 
 namespace zoomforge {
 
@@ -26,8 +25,8 @@ struct AlignConfig {
     int maxIterations = 60;
     double terminationEpsilon = 1e-7;
     double minSharpnessRatio = 0.20;   // reject frames < 20% as sharp as best
-    double maxTranslationFrac = 0.30;  // reject if |t| > 30% of image size
-    double minDet = 0.5;               // reject if |det| of linear part out of [0.5, 2.0]
+    double maxTranslationFrac = 0.30;  // reject if |t| > 30% of image diagonal
+    double minDet = 0.5;               // reject if determinant is outside [0.5, 2.0]
     double maxDet = 2.0;
 };
 
@@ -69,15 +68,18 @@ AlignResult estimateTransform(const cv::Mat& src, const cv::Mat& ref,
 // (valid-region mask is computed separately for the merge).
 cv::Mat warpToRef(const cv::Mat& src, const cv::Mat& T, const cv::Size& refSize);
 
-// Compute a per-pixel valid mask: 1 where the source maps into the output,
+// Compute a per-pixel valid mask: 255 where the source maps into the output,
 // 0 in the border region that the warp cannot fill.
 cv::Mat computeValidMask(const cv::Size& srcSize, const cv::Mat& T,
                          const cv::Size& refSize);
 
-// Convert a YUV_420_888 planar frame to BGR (CV_8UC3).
-// y/u/v: plane pointers; yStride/uvStride: row strides in bytes.
+// Convert a YUV_420_888 frame to BGR (CV_8UC3). Supports planar and
+// interleaved chroma planes by honoring each plane's row and pixel strides.
 cv::Mat yuv420ToBgr(const uint8_t* y, const uint8_t* u, const uint8_t* v,
-                    int width, int height, int yStride, int uvStride);
+                    int width, int height,
+                    int yStride, int yPixelStride,
+                    int uStride, int uPixelStride,
+                    int vStride, int vPixelStride);
 
 // Main entry: align a burst of BGR frames and produce a merged image.
 MergeResult alignAndMerge(const std::vector<cv::Mat>& framesBgr,

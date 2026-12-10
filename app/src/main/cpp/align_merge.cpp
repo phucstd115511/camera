@@ -1,23 +1,20 @@
 // ZoomForge Cam — multi-frame burst alignment + weighted merge (Phase 2).
 //
-// See align_merge.h for the algorithm description. This TU is pure C++
-// (no JNI, no Android deps) so it can be unit-tested on the host.
+// See align_merge.h for the algorithm description. This translation unit has
+// no JNI or Android dependencies and can be tested on the host with OpenCV.
 
 #include "align_merge.h"
 
 #include <opencv2/imgproc.hpp>
-#include <opencv2/calib3d.hpp>
-#include <opencv2/core.hpp>
-#include <opencv2/imgcodecs.hpp>
-#include <opencv2/photo.hpp>
 #include <opencv2/video/tracking.hpp>   // findTransformECC, MOTION_EUCLIDEAN
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <cstring>
-#include <limits>
+#include <cstdint>
+#include <iterator>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -25,103 +22,149 @@ namespace {
 using Clock = std::chrono::steady_clock;
 
 double nowMs() {
-    static const auto t0 = Clock::now();
-    return std::chrono::duration_cast<std::chrono::milliseconds>(
-        Clock::now() - t0).count();
+    return std::chrono::duration<double, std::milli>(Clock::now().time_since_epoch()).count();
 }
 
 // --- YUV -> BGR ------------------------------------------------------------
-// YUV_420_888 is semi-planar: Y at yStride, interleaved UV at uvStride.
-// We build a 2-channel (Y, UV) cv::Mat and use cvtColor with COLOR_YCrCb2BGR,
-// which matches Android's YUV_420_888 layout (U,V interleaved, V first).
 cv::Mat yuv420ToBgr(const uint8_t* y, const uint8_t* u, const uint8_t* v,
-                    int width, int height, int yStride, int uvStride) {
-    if (!y || !u || !v || width <= 0 || height <= 0) return cv::Mat();
-    cv::Mat yPlane(height, width, CV_8UC1, const_cast<uint8_t*>(y), yStride);
-    // Interleave U and V into a half-resolution UV plane.
-    const int halfW = width / 2;
-    const int halfH = height / 2;
-    cv::Mat uvPlane(halfH, halfW, CV_8UC2);
-    for (int r = 0; r < halfH; ++r) {
-        const uint8_t* up = u + static_cast<size_t>(r) * uvStride;
-        const uint8_t* vp = v + static_cast<size_t>(r) * uvStride;
-        uint8_t* dst = uvPlane.ptr<uint8_t>(r);
-        for (int c = 0; c < halfW; ++c) {
-            dst[2 * c] = vp[c];   // Cr
-            dst[2 * c + 1] = up[c]; // Cb
+                    int width, int height,
+                    int yStride, int yPixelStride,
+                    int uStride, int uPixelStride,
+                    int vStride, int vPixelStride) {
+    if (!y || !u || !v || width <= 0 || height <= 0 ||
+        (width & 1) != 0 || (height & 1) != 0 ||
+        yStride <= 0 || yPixelStride <= 0 ||
+        uStride <= 0 || uPixelStride <= 0 ||
+        vStride <= 0 || vPixelStride <= 0) {
+        return cv::Mat();
+    }
+
+    const int chromaWidth = width / 2;
+    const int chromaHeight = height / 2;
+    const int yRowBytes = (width - 1) * yPixelStride + 1;
+    const int uRowBytes = (chromaWidth - 1) * uPixelStride + 1;
+    const int vRowBytes = (chromaWidth - 1) * vPixelStride + 1;
+    if (yStride < yRowBytes || uStride < uRowBytes || vStride < vRowBytes) {
+        return cv::Mat();
+    }
+
+    cv::Mat yPlane;
+    if (yPixelStride == 1) {
+        // OpenCV can read a padded Y plane directly.
+        yPlane = cv::Mat(height, width, CV_8UC1,
+                         const_cast<uint8_t*>(y), static_cast<size_t>(yStride));
+    } else {
+        // The Android Y plane normally has pixelStride=1, but normalize it if
+        // a device supplies a different layout.
+        yPlane.create(height, width, CV_8UC1);
+        for (int row = 0; row < height; ++row) {
+            const uint8_t* src = y + static_cast<size_t>(row) * yStride;
+            uint8_t* dst = yPlane.ptr<uint8_t>(row);
+            for (int col = 0; col < width; ++col) {
+                dst[col] = src[static_cast<size_t>(col) * yPixelStride];
+            }
         }
     }
-    cv::Mat yuv;
-    cv::merge(std::vector<cv::Mat>{yPlane, uvPlane}, yuv); // CV_8UC2
+
+    // cvtColorTwoPlane expects a half-resolution, two-channel UV plane. Build
+    // NV12 order (U then V), honoring independent Android plane strides.
+    cv::Mat uvPlane(chromaHeight, chromaWidth, CV_8UC2);
+    for (int row = 0; row < chromaHeight; ++row) {
+        const uint8_t* uRow = u + static_cast<size_t>(row) * uStride;
+        const uint8_t* vRow = v + static_cast<size_t>(row) * vStride;
+        uint8_t* dst = uvPlane.ptr<uint8_t>(row);
+        for (int col = 0; col < chromaWidth; ++col) {
+            dst[2 * col] = uRow[static_cast<size_t>(col) * uPixelStride];
+            dst[2 * col + 1] = vRow[static_cast<size_t>(col) * vPixelStride];
+        }
+    }
+
     cv::Mat bgr;
-    cvtColor(yuv, bgr, cv::COLOR_YCrCb2BGR);
+    cv::cvtColorTwoPlane(yPlane, uvPlane, bgr, cv::COLOR_YUV2BGR_NV12);
     return bgr;
 }
 
 // --- Sharpness -------------------------------------------------------------
 double computeSharpness(const cv::Mat& gray) {
-    if (gray.empty()) return 0.0;
+    if (gray.empty() || gray.type() != CV_8UC1) return 0.0;
     cv::Mat lap;
     cv::Laplacian(gray, lap, CV_64F);
-    cv::Scalar m, s;
-    cv::meanStdDev(lap, m, s);
-    return s[0] * s[0];  // variance of Laplacian
+    cv::Scalar mean, stddev;
+    cv::meanStdDev(lap, mean, stddev);
+    return stddev[0] * stddev[0];
 }
 
 // --- ECC transform ---------------------------------------------------------
 zoomforge::AlignResult estimateTransform(const cv::Mat& src, const cv::Mat& ref,
-                              const zoomforge::AlignConfig& cfg) {
-    zoomforge::AlignResult res;
-    if (src.empty() || ref.empty() || src.size() != ref.size()) {
-        res.error = "empty or size-mismatched images";
-        return res;
+                                         const zoomforge::AlignConfig& cfg) {
+    zoomforge::AlignResult result;
+    if (src.empty() || ref.empty() || src.size() != ref.size() ||
+        src.type() != CV_8UC1 || ref.type() != CV_8UC1) {
+        result.error = "empty, invalid, or size-mismatched grayscale images";
+        return result;
     }
+
     cv::Mat warp = cv::Mat::eye(2, 3, CV_64F);
-    const int flags = cv::MOTION_EUCLIDEAN;
-    const cv::TermCriteria tc(cv::TermCriteria::COUNT | cv::TermCriteria::EPS,
-                              cfg.maxIterations, cfg.terminationEpsilon);
-    const double score = cv::findTransformECC(src, ref, warp, flags, tc);
-    if (score < 0.0 || !cv::countNonZero(warp)) {
-        res.error = "ECC failed (score=" + std::to_string(score) + ")";
-        return res;
+    const cv::TermCriteria criteria(cv::TermCriteria::COUNT | cv::TermCriteria::EPS,
+                                    cfg.maxIterations, cfg.terminationEpsilon);
+    double score = 0.0;
+    try {
+        // OpenCV's warp maps template coordinates back into the input image;
+        // using the reference as template makes WARP_INVERSE_MAP place src in ref space.
+        score = cv::findTransformECC(ref, src, warp, cv::MOTION_EUCLIDEAN, criteria);
+    } catch (const cv::Exception& error) {
+        result.error = std::string("ECC failed: ") + error.what();
+        return result;
     }
-    // Reject degenerate transforms: translation too large or determinant out of range.
+    if (!std::isfinite(score) || score < 0.0 || cv::countNonZero(warp) == 0) {
+        result.error = "ECC returned an invalid transform";
+        return result;
+    }
+
+    // Reject degenerate transforms: translation too large or determinant out
+    // of the expected range for a near-rigid handheld burst.
     const double tx = warp.at<double>(0, 2);
     const double ty = warp.at<double>(1, 2);
     const double a = warp.at<double>(0, 0);
     const double b = warp.at<double>(0, 1);
     const double c = warp.at<double>(1, 0);
     const double d = warp.at<double>(1, 1);
-    const double det = a * d - b * c;
-    const double imgDiag = std::sqrt(src.cols * 1.0 * src.cols +
-                                     src.rows * 1.0 * src.rows);
-    if (std::sqrt(tx * tx + ty * ty) > cfg.maxTranslationFrac * imgDiag) {
-        res.error = "translation too large";
-        return res;
+    const double determinant = a * d - b * c;
+    const double imageDiagonal = std::hypot(static_cast<double>(src.cols),
+                                            static_cast<double>(src.rows));
+    if (std::hypot(tx, ty) > cfg.maxTranslationFrac * imageDiagonal) {
+        result.error = "translation too large";
+        return result;
     }
-    if (det < cfg.minDet || det > cfg.maxDet) {
-        res.error = "degenerate determinant " + std::to_string(det);
-        return res;
+    if (!std::isfinite(determinant) || determinant < cfg.minDet ||
+        determinant > cfg.maxDet) {
+        result.error = "degenerate determinant " + std::to_string(determinant);
+        return result;
     }
-    res.ok = true;
-    res.transform = warp;
-    res.eccScore = score;
-    return res;
+
+    result.ok = true;
+    result.transform = warp;
+    result.eccScore = score;
+    return result;
 }
 
 // --- Warp + valid mask ------------------------------------------------------
-cv::Mat warpToRef(const cv::Mat& src, const cv::Mat& T, const cv::Size& refSize) {
+cv::Mat warpToRef(const cv::Mat& src, const cv::Mat& transform,
+                  const cv::Size& refSize) {
     cv::Mat out;
-    cv::warpAffine(src, out, T, refSize, cv::INTER_LINEAR, cv::BORDER_REFLECT);
+    cv::warpAffine(src, out, transform, refSize,
+                   cv::INTER_LINEAR | cv::WARP_INVERSE_MAP, cv::BORDER_REFLECT);
     return out;
 }
 
-cv::Mat computeValidMask(const cv::Size& srcSize, const cv::Mat& T,
+cv::Mat computeValidMask(const cv::Size& srcSize, const cv::Mat& transform,
                          const cv::Size& refSize) {
-    // Warp a solid white rectangle of the source size; where it lands is valid.
+    // Warp a solid white rectangle; only source pixels mapped inside the
+    // output bounds contribute to the weighted merge.
     cv::Mat srcMask(srcSize.height, srcSize.width, CV_8UC1, cv::Scalar(255));
     cv::Mat warped;
-    cv::warpAffine(srcMask, warped, T, refSize, cv::INTER_NEAREST,
+    cv::warpAffine(srcMask, warped, transform, refSize,
+                   cv::INTER_NEAREST | cv::WARP_INVERSE_MAP,
                    cv::BORDER_CONSTANT, cv::Scalar(0));
     return warped;
 }
@@ -141,72 +184,93 @@ AlignResult estimateTransform(const cv::Mat& src, const cv::Mat& ref,
     return ::estimateTransform(src, ref, cfg);
 }
 
-cv::Mat warpToRef(const cv::Mat& src, const cv::Mat& T, const cv::Size& refSize) {
-    return ::warpToRef(src, T, refSize);
+cv::Mat warpToRef(const cv::Mat& src, const cv::Mat& transform,
+                  const cv::Size& refSize) {
+    return ::warpToRef(src, transform, refSize);
 }
 
-cv::Mat computeValidMask(const cv::Size& srcSize, const cv::Mat& T,
+cv::Mat computeValidMask(const cv::Size& srcSize, const cv::Mat& transform,
                          const cv::Size& refSize) {
-    return ::computeValidMask(srcSize, T, refSize);
+    return ::computeValidMask(srcSize, transform, refSize);
 }
 
 cv::Mat yuv420ToBgr(const uint8_t* y, const uint8_t* u, const uint8_t* v,
-                    int width, int height, int yStride, int uvStride) {
-    return ::yuv420ToBgr(y, u, v, width, height, yStride, uvStride);
+                    int width, int height,
+                    int yStride, int yPixelStride,
+                    int uStride, int uPixelStride,
+                    int vStride, int vPixelStride) {
+    return ::yuv420ToBgr(y, u, v, width, height,
+                         yStride, yPixelStride,
+                         uStride, uPixelStride,
+                         vStride, vPixelStride);
 }
 
 MergeResult alignAndMerge(const std::vector<cv::Mat>& framesBgr,
                           const AlignConfig& cfg) {
-    MergeResult res;
-    res.framesInput = static_cast<int>(framesBgr.size());
+    MergeResult result;
+    result.framesInput = static_cast<int>(framesBgr.size());
     if (framesBgr.empty()) {
-        res.fallbackReason = 2;
-        res.error = "empty burst";
-        return res;
-    }
-    if (framesBgr.size() == 1) {
-        res.merged = framesBgr[0].clone();
-        res.framesAligned = 1;
-        res.fallbackReason = 1;
-        return res;
+        result.fallbackReason = 2;
+        result.error = "empty burst";
+        return result;
     }
 
-    const double t0 = nowMs();
+    // Ignore invalid/mismatched frames instead of allowing cvtColor/ECC to
+    // throw and abort the entire burst. Camera2 normally supplies equal-sized
+    // CV_8UC3 frames; the validation also keeps this host API defensive.
+    cv::Size frameSize;
+    std::vector<cv::Mat> validFrames;
+    validFrames.reserve(framesBgr.size());
+    for (const cv::Mat& frame : framesBgr) {
+        if (frame.empty() || frame.type() != CV_8UC3) continue;
+        if (frameSize.empty()) frameSize = frame.size();
+        if (frame.size() == frameSize) validFrames.push_back(frame);
+    }
+    if (validFrames.empty()) {
+        result.fallbackReason = 2;
+        result.error = "no valid BGR frames";
+        return result;
+    }
+    if (validFrames.size() == 1) {
+        result.merged = validFrames.front().clone();
+        result.framesAligned = 1;
+        result.fallbackReason = 1;
+        return result;
+    }
+
+    const double totalStart = nowMs();
 
     // --- Step 1: grayscale + sharpness per frame ---------------------------
     std::vector<cv::Mat> grays;
-    std::vector<double> sharp;
-    grays.reserve(framesBgr.size());
-    sharp.reserve(framesBgr.size());
-    const double t1 = nowMs();
-    for (const auto& f : framesBgr) {
-        cv::Mat g;
-        cvtColor(f, g, cv::COLOR_BGR2GRAY);
-        grays.push_back(g);
-        sharp.push_back(computeSharpness(g));
+    std::vector<double> sharpness;
+    grays.reserve(validFrames.size());
+    sharpness.reserve(validFrames.size());
+    const double sharpnessStart = nowMs();
+    for (const cv::Mat& frame : validFrames) {
+        cv::Mat gray;
+        cv::cvtColor(frame, gray, cv::COLOR_BGR2GRAY);
+        grays.push_back(gray);
+        sharpness.push_back(computeSharpness(gray));
     }
-    res.timings.yuvToBgrMs = nowMs() - t1;
+    result.timings.sharpnessMs = nowMs() - sharpnessStart;
 
-    // --- Step 2: pick sharpest frame as reference --------------------------
-    int bestIdx = 0;
-    for (size_t i = 1; i < sharp.size(); ++i) {
-        if (sharp[i] > sharp[bestIdx]) bestIdx = static_cast<int>(i);
-    }
-    const double bestSharp = sharp[bestIdx];
-    if (bestSharp <= 0.0) {
-        res.fallbackReason = 1;
-        res.merged = framesBgr[bestIdx].clone();
-        res.framesAligned = 1;
-        res.timings.totalMs = nowMs() - t0;
-        return res;
+    // --- Step 2: pick the sharpest frame as reference ----------------------
+    const int bestIndex = static_cast<int>(std::distance(
+        sharpness.begin(), std::max_element(sharpness.begin(), sharpness.end())));
+    const double bestSharpness = sharpness[bestIndex];
+    if (bestSharpness <= 0.0) {
+        result.merged = validFrames[bestIndex].clone();
+        result.framesAligned = 1;
+        result.fallbackReason = 1;
+        result.timings.totalMs = nowMs() - totalStart;
+        return result;
     }
 
-    const cv::Size refSize = framesBgr[bestIdx].size();
-    cv::Mat refGray = grays[bestIdx];
+    const cv::Size refSize = validFrames[bestIndex].size();
+    const cv::Mat& refGray = grays[bestIndex];
 
-    // --- Step 3: align each other frame to the reference -------------------
+    // --- Step 3: align each usable frame to the reference -----------------
     struct Candidate {
-        int idx = -1;
         cv::Mat warped;
         cv::Mat valid;
         double weight = 0.0;
@@ -214,89 +278,95 @@ MergeResult alignAndMerge(const std::vector<cv::Mat>& framesBgr,
         double eccScore = 0.0;
     };
     std::vector<Candidate> candidates;
-    candidates.reserve(framesBgr.size());
-    const double t2 = nowMs();
-    for (size_t i = 0; i < framesBgr.size(); ++i) {
-        if (static_cast<int>(i) == bestIdx) {
-            Candidate c;
-            c.idx = static_cast<int>(i);
-            c.warped = framesBgr[i].clone();
-            c.valid = cv::Mat::ones(refSize, CV_8UC1);
-            c.weight = 1.0;
-            c.sharpness = sharp[i];
-            c.eccScore = 1.0;
-            candidates.push_back(c);
+    candidates.reserve(validFrames.size());
+    const double alignStart = nowMs();
+    for (size_t i = 0; i < validFrames.size(); ++i) {
+        if (static_cast<int>(i) == bestIndex) {
+            Candidate candidate;
+            candidate.warped = validFrames[i].clone();
+            candidate.valid = cv::Mat(refSize, CV_8UC1, cv::Scalar(255));
+            candidate.sharpness = sharpness[i];
+            candidate.eccScore = 1.0;
+            candidates.push_back(std::move(candidate));
             continue;
         }
-        if (sharp[i] < cfg.minSharpnessRatio * bestSharp) {
-            continue;  // too blurry to help
-        }
-        const AlignResult ar = estimateTransform(grays[i], refGray, cfg);
-        if (!ar.ok) continue;
-        Candidate c;
-        c.idx = static_cast<int>(i);
-        c.warped = warpToRef(framesBgr[i], ar.transform, refSize);
-        c.valid = computeValidMask(framesBgr[i].size(), ar.transform, refSize);
-        c.sharpness = sharp[i];
-        c.eccScore = ar.eccScore;
-        candidates.push_back(c);
-    }
-    res.timings.alignMs = nowMs() - t2;
+        if (sharpness[i] < cfg.minSharpnessRatio * bestSharpness) continue;
 
-    // --- Step 4: weighted-average merge ------------------------------------
-    const double t3 = nowMs();
-    if (candidates.empty()) {
-        res.fallbackReason = 1;
-        res.merged = framesBgr[bestIdx].clone();
-        res.framesAligned = 1;
-        res.timings.mergeMs = nowMs() - t3;
-        res.timings.totalMs = nowMs() - t0;
-        return res;
+        const AlignResult alignment = estimateTransform(grays[i], refGray, cfg);
+        if (!alignment.ok) continue;
+
+        Candidate candidate;
+        candidate.warped = warpToRef(validFrames[i], alignment.transform, refSize);
+        candidate.valid = computeValidMask(validFrames[i].size(),
+                                           alignment.transform, refSize);
+        candidate.sharpness = sharpness[i];
+        candidate.eccScore = alignment.eccScore;
+        candidates.push_back(std::move(candidate));
+    }
+    result.timings.alignMs = nowMs() - alignStart;
+
+    // If every other frame failed alignment, return a useful single frame and
+    // mark that fallback explicitly (rather than reporting a multi-frame merge).
+    if (candidates.size() < 2) {
+        result.merged = validFrames[bestIndex].clone();
+        result.framesAligned = 1;
+        result.fallbackReason = 1;
+        result.timings.totalMs = nowMs() - totalStart;
+        return result;
     }
 
-    // Normalise weights: sharpness * ECC confidence.
-    double wSum = 0.0;
-    for (auto& c : candidates) {
-        c.weight = c.sharpness * (0.5 + 0.5 * c.eccScore);
-        wSum += c.weight;
+    // --- Step 4: per-pixel sharpness/ECC weighted merge --------------------
+    const double mergeStart = nowMs();
+    double weightSum = 0.0;
+    for (Candidate& candidate : candidates) {
+        candidate.weight = candidate.sharpness * (0.5 + 0.5 * candidate.eccScore);
+        weightSum += candidate.weight;
     }
-    if (wSum <= 0.0) {
-        res.fallbackReason = 1;
-        res.merged = framesBgr[bestIdx].clone();
-        res.framesAligned = 1;
-        res.timings.mergeMs = nowMs() - t3;
-        res.timings.totalMs = nowMs() - t0;
-        return res;
+    if (!std::isfinite(weightSum) || weightSum <= 0.0) {
+        result.merged = validFrames[bestIndex].clone();
+        result.framesAligned = 1;
+        result.fallbackReason = 1;
+        result.timings.mergeMs = nowMs() - mergeStart;
+        result.timings.totalMs = nowMs() - totalStart;
+        return result;
     }
-    for (auto& c : candidates) c.weight /= wSum;
+    for (Candidate& candidate : candidates) candidate.weight /= weightSum;
 
-    // Accumulate weighted sums + validity count.
     cv::Mat accum = cv::Mat::zeros(refSize, CV_64FC3);
-    cv::Mat validCount = cv::Mat::zeros(refSize, CV_32SC1);
-    for (const auto& c : candidates) {
-        cv::Mat f64;
-        c.warped.convertTo(f64, CV_64FC3);
-        accum += c.weight * f64;
-        validCount += c.valid;
+    cv::Mat accumulatedWeight = cv::Mat::zeros(refSize, CV_64FC1);
+    for (const Candidate& candidate : candidates) {
+        cv::Mat frame64;
+        candidate.warped.convertTo(frame64, CV_64FC3);
+        cv::Mat valid64;
+        candidate.valid.convertTo(valid64, CV_64FC1, 1.0 / 255.0);
+        cv::Mat validChannels[] = {valid64, valid64, valid64};
+        cv::Mat valid3;
+        cv::merge(validChannels, 3, valid3);
+        accum += candidate.weight * frame64.mul(valid3);
+        accumulatedWeight += candidate.weight * valid64;
     }
-    // Avoid division by zero: where no frame is valid, use the reference.
-    cv::Mat mask = validCount > 0;
-    cv::Mat merged;
-    accum.convertTo(merged, CV_8UC3);
-    // Fill holes with the reference frame.
-    if (cv::countNonZero(mask) < static_cast<size_t>(refSize.area())) {
-        cv::Mat ref64;
-        framesBgr[bestIdx].convertTo(ref64, CV_64FC3);
-        cv::Mat hole = (mask == 0);
-        ref64.copyTo(accum, hole);
-        accum.convertTo(merged, CV_8UC3);
-    }
-    res.merged = merged;
-    res.framesAligned = static_cast<int>(candidates.size());
-    res.fallbackReason = 0;
-    res.timings.mergeMs = nowMs() - t3;
-    res.timings.totalMs = nowMs() - t0;
-    return res;
+
+    // Normalize by the accumulated valid weight at every pixel. Reflected warp
+    // borders are excluded by the masks, and uncovered pixels use the sharpest
+    // source frame rather than dividing by zero.
+    cv::Mat safeWeight;
+    cv::max(accumulatedWeight, 1e-12, safeWeight);
+    cv::Mat denominatorChannels[] = {safeWeight, safeWeight, safeWeight};
+    cv::Mat denominator3;
+    cv::merge(denominatorChannels, 3, denominator3);
+    cv::Mat merged64;
+    cv::divide(accum, denominator3, merged64);
+    const cv::Mat holes = accumulatedWeight <= 0.0;
+    cv::Mat ref64;
+    validFrames[bestIndex].convertTo(ref64, CV_64FC3);
+    ref64.copyTo(merged64, holes);
+    merged64.convertTo(result.merged, CV_8UC3);
+
+    result.framesAligned = static_cast<int>(candidates.size());
+    result.fallbackReason = 0;
+    result.timings.mergeMs = nowMs() - mergeStart;
+    result.timings.totalMs = nowMs() - totalStart;
+    return result;
 }
 
 }  // namespace zoomforge

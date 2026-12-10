@@ -1,21 +1,18 @@
-// ZoomForge Cam — Post-capture AI pipeline (native C++17)
+// ZoomForge Cam — post-capture pipeline (native C++17).
 //
 // Design:
-//   * All heavy work (YUV->RGB, burst align/merge, AI inference) runs on the
-//     calling thread (a Kotlin Dispatchers.IO thread). No own threads here.
-//   * Handles are opaque 64-bit values owned by native; Kotlin never derefs.
-//   * Memory is reference-counted: every handle must be freed exactly once.
-//
-// Phase 1 contract: submitBurst() stores the burst for later processing.
-// Phase 2/3 will add align/merge + tiled AI super-resolution.
+//   * Camera frames are copied into native-owned memory during submitBurst().
+//   * Handles/job ids are opaque to Kotlin; callers release each job once done.
+//   * Alignment, merge and optional SR run synchronously on a Kotlin IO worker.
 
 #pragma once
 
-#include <cstdint>
 #include <cstddef>
-#include <vector>
-#include <string>
+#include <cstdint>
 #include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
 
 #include "align_merge.h"
 #include "ai_super_res.h"
@@ -23,22 +20,29 @@
 namespace zoomforge {
 
 struct BurstFrameRef {
-    const uint8_t* yPlane;
-    const uint8_t* uPlane;
-    const uint8_t* vPlane;
-    int32_t yStride;
-    int32_t uvStride;
-    int64_t timestampNs;
+    const uint8_t* yPlane = nullptr;
+    const uint8_t* uPlane = nullptr;
+    const uint8_t* vPlane = nullptr;
+    int32_t yStride = 0;
+    int32_t yPixelStride = 1;
+    int32_t uStride = 0;
+    int32_t uPixelStride = 1;
+    int32_t vStride = 0;
+    int32_t vPixelStride = 1;
+    size_t yBytes = 0;
+    size_t uBytes = 0;
+    size_t vBytes = 0;
+    int64_t timestampNs = 0;
 };
 
 struct BurstSubmitResult {
-    int32_t jobId;          // >=0 on success, -1 on failure
-    int32_t frameCount;
-    int32_t width;
-    int32_t height;
+    int32_t jobId = -1;         // >=0 on success, -1 on failure
+    int32_t frameCount = 0;
+    int32_t width = 0;
+    int32_t height = 0;
 };
 
-// Opaque handle to a native-owned image buffer (BGR, 8UC3).
+// Opaque handle to a native-owned BGR, 8UC3 image buffer.
 using NativeImageHandle = uint64_t;
 
 // Result of running align+merge on a stored job.
@@ -59,8 +63,8 @@ public:
     BurstPipeline(const BurstPipeline&) = delete;
     BurstPipeline& operator=(const BurstPipeline&) = delete;
 
-    // Submit a burst of YUV_420_888 frames. Native copies the plane data
-    // (no zero-copy) so the caller may free the buffers immediately.
+    // Submit a burst of YUV_420_888 frames. Native copies the required plane
+    // bytes before returning, so the caller may then close each Android Image.
     // Returns a job id on success, -1 on failure.
     virtual int32_t submitBurst(
         int32_t width,
@@ -68,10 +72,10 @@ public:
         const std::vector<BurstFrameRef>& frames
     ) = 0;
 
-    // Convert an Android Bitmap (ARGB_8888) into a native BGR buffer.
+    // Convert an Android Bitmap (RGBA_8888) into a native-owned BGR buffer.
     // Returns a handle that must be released with freeImage().
     virtual NativeImageHandle bitmapToHandle(
-        const uint8_t* argbPixels,
+        const uint8_t* rgbaPixels,
         int32_t width,
         int32_t height,
         int32_t stride
@@ -79,48 +83,43 @@ public:
 
     virtual void freeImage(NativeImageHandle handle) = 0;
 
-    // Phase 2: align + weighted-average merge the stored burst.
-    // Returns 0 on success (result in outResult), -1 on failure.
+    // Align + weighted-average merge the stored burst. Returns 0 on success
+    // (including the single-best-frame fallback), -1 on invalid input/error.
     virtual int32_t alignAndMerge(int32_t jobId, AlignMergeResult& outResult) = 0;
 
-    // Retrieve the merged BGR image from a completed job as an ARGB_8888
-// bitmap (row-major, stride = width * 4). The job must have been processed
-// by alignAndMerge() first. Returns 0 on success, -1 on failure.
-virtual int32_t retrieveMergedBitmap(int32_t jobId,
-                                     std::vector<uint8_t>& outPixels,
-                                     int32_t& outWidth,
-                                     int32_t& outHeight) = 0;
+    // Retrieve the merged (or SR-enhanced) image as tightly-packed RGBA_8888.
+    // The job must have been processed by alignAndMerge() first.
+    virtual int32_t retrieveMergedBitmap(int32_t jobId,
+                                         std::vector<uint8_t>& outPixels,
+                                         int32_t& outWidth,
+                                         int32_t& outHeight) = 0;
 
-    // Initialise the SR engine from a model directory on disk. The caller
-    // (JNI) is responsible for extracting the .param/.bin from assets into
-    // a cache directory first. Returns 0 on success, -1 on failure.
+    // Initialise the optional SR engine. Returns 0 on success, -1 otherwise.
     virtual int32_t initSuperRes(const std::string& modelDir,
                                  const std::string& paramName,
                                  const std::string& binName,
                                  const SuperResConfig& cfg) = 0;
 
-    // Phase 3: run tiled super-resolution on the merged image of a job.
-    // The merged image must already exist (alignAndMerge() called first).
-    // Returns 0 on success (result in outResult), -1 on failure.
+    // Run tiled SR using the config supplied to initSuperRes(). The merged
+    // image must already exist. Returns 0 on success, -1 on failure.
     virtual int32_t runSuperResolution(int32_t jobId,
-                                       const SuperResConfig& cfg,
                                        SuperResResult& outResult) = 0;
 
-    // Release the SR engine and its model weights.
     virtual void shutdownSuperRes() = 0;
-
-    // Free a job's native buffers. Call once the caller is done with the
-    // job (after retrieveMergedBitmap / runSuperResolution). Idempotent.
     virtual void releaseJob(int32_t jobId) = 0;
 
-    // Phase 3 hook (stubbed, returns -1 until implemented).
-    virtual int32_t aiEnhance(int32_t jobId, int32_t scale) { return -1; }
-    virtual std::string lastError() const { return error_; }
+    virtual std::string lastError() const {
+        std::lock_guard<std::mutex> lock(errorMutex_);
+        return error_;
+    }
 
-    // Diagnostics are settable by the JNI layer and by subclasses.
-    void setError(const std::string& msg) { error_ = msg; }
+    void setError(const std::string& msg) {
+        std::lock_guard<std::mutex> lock(errorMutex_);
+        error_ = msg;
+    }
 
 protected:
+    mutable std::mutex errorMutex_;
     std::string error_;
 };
 

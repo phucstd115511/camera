@@ -11,5 +11,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "MagicCam"
+rootProject.name = "ZoomForgeCam"
 include(":app")
