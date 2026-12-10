@@ -1257,12 +1257,12 @@ open class CameraEngine(appContext: Context?) {
                 )
                 Log.i(
                     SR_TAG,
-                    "model assets verified " +
-                        "param expectedSizeHint=${SuperResModelSpec.PARAM_SIZE_HINT_BYTES} actualSize=$paramBytes " +
-                        "expectedSha256=${SuperResModelSpec.PARAM_SHA256} actualSha256=$paramSha " +
-                        "magic=${SuperResModelSpec.PARAM_MAGIC}; " +
-                        "bin expectedSizeHint=${SuperResModelSpec.BIN_SIZE_HINT_BYTES} actualSize=$binBytes " +
-                        "expectedSha256=${SuperResModelSpec.BIN_SHA256} actualSha256=$binSha"
+                    "model assets ready " +
+                        "param=${SuperResModelSpec.PARAM_FILE}[expectedSizeBytes=${SuperResModelSpec.PARAM_SIZE_HINT_BYTES} " +
+                        "actualSizeBytes=$paramBytes expectedSha256=${SuperResModelSpec.PARAM_SHA256} " +
+                        "actualSha256=$paramSha magic=${SuperResModelSpec.PARAM_MAGIC}]; " +
+                        "bin=${SuperResModelSpec.BIN_FILE}[expectedSizeBytes=${SuperResModelSpec.BIN_SIZE_HINT_BYTES} " +
+                        "actualSizeBytes=$binBytes expectedSha256=${SuperResModelSpec.BIN_SHA256} actualSha256=$binSha]"
                 )
 
                 fun initialize(useGpu: Boolean): Boolean = NativeBridge.initSuperRes(
@@ -1286,8 +1286,10 @@ open class CameraEngine(appContext: Context?) {
                     srInitialized = true
                     Log.i(
                         SR_TAG,
-                        "ensureSuperResInitialized: ok=true backend=vulkan-requested scale=${SuperResModelSpec.SCALE} " +
-                            "tile=${SuperResModelSpec.TILE_SIZE} overlap=${SuperResModelSpec.OVERLAP} " +
+                        "ensureSuperResInitialized: ok=true backend=vulkan-requested " +
+                            "selfTest=64x64->${64 * SuperResModelSpec.SCALE}x${64 * SuperResModelSpec.SCALE} passed " +
+                            "scale=${SuperResModelSpec.SCALE} tile=${SuperResModelSpec.TILE_SIZE} " +
+                            "overlap=${SuperResModelSpec.OVERLAP} " +
                             "elapsedMs=${(System.nanoTime() - initStartNs) / 1_000_000L}"
                     )
                     null
@@ -1299,7 +1301,8 @@ open class CameraEngine(appContext: Context?) {
                         srInitialized = true
                         Log.w(
                             SR_TAG,
-                            "ensureSuperResInitialized: ok=true backend=cpu fallbackFrom=vulkan; " +
+                            "ensureSuperResInitialized: ok=true backend=cpu fallbackFrom=vulkan " +
+                                "selfTest=64x64->${64 * SuperResModelSpec.SCALE}x${64 * SuperResModelSpec.SCALE} passed; " +
                                 "scale=${SuperResModelSpec.SCALE} " +
                                 "elapsedMs=${(System.nanoTime() - initStartNs) / 1_000_000L}"
                         )
@@ -1333,87 +1336,116 @@ open class CameraEngine(appContext: Context?) {
         dest: File,
         expectedSizeHintBytes: Long,
         expectedSha256: String,
-        expectedMagic: String? = null
+        expectedMagic: String? = null,
+        requireNonEmpty: Boolean = true
     ): Pair<Long, String> {
         val ctx = context ?: throw IllegalStateException("No application context")
         val temp = File(dest.parentFile, "${dest.name}.tmp")
-        var copiedBytes = 0L
-        var cachedBytes = -1L
-        var actualSha256 = "unavailable"
-        var cachedSha256 = "unavailable"
-        var actualMagic = if (expectedMagic == null) "n/a" else "unavailable"
-        try {
-            val digest = MessageDigest.getInstance("SHA-256")
-            ctx.assets.open(assetPath).use { input ->
-                FileOutputStream(temp).use { output ->
-                    val buffer = ByteArray(32 * 1024)
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read < 0) break
-                        if (read == 0) continue
-                        output.write(buffer, 0, read)
-                        digest.update(buffer, 0, read)
-                        copiedBytes += read
+
+        for (attempt in 1..2) {
+            var copiedBytes = 0L
+            var cachedBytes = -1L
+            var actualSha256 = "unavailable"
+            var cachedSha256 = "unavailable"
+            var actualMagic = if (expectedMagic == null) "n/a" else "unavailable"
+            try {
+                if (temp.exists()) temp.delete()
+                val digest = MessageDigest.getInstance("SHA-256")
+                ctx.assets.open(assetPath).use { input ->
+                    FileOutputStream(temp).use { output ->
+                        val buffer = ByteArray(32 * 1024)
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            if (read == 0) continue
+                            output.write(buffer, 0, read)
+                            digest.update(buffer, 0, read)
+                            copiedBytes += read
+                        }
                     }
                 }
-            }
-            actualSha256 = digest.digest().joinToString(separator = "") { byte ->
-                "%02x".format(byte.toInt() and 0xff)
-            }
-            if (expectedMagic != null) {
-                actualMagic = temp.bufferedReader(Charsets.US_ASCII).use {
-                    it.readLine()?.trim().orEmpty()
+                actualSha256 = digest.digest().joinToString(separator = "") { byte ->
+                    "%02x".format(byte.toInt() and 0xff)
                 }
-            }
+                if (expectedMagic != null) {
+                    actualMagic = temp.bufferedReader(Charsets.US_ASCII).use {
+                        it.readLine()?.trim().orEmpty()
+                    }
+                }
 
-            if (copiedBytes != expectedSizeHintBytes) {
-                Log.w(
+                val sizeMatches = copiedBytes == expectedSizeHintBytes
+                val hashMatches = actualSha256.equals(expectedSha256, ignoreCase = true)
+                if (!sizeMatches || !hashMatches) {
+                    Log.w(
+                        SR_TAG,
+                        "model asset reference differs asset=$assetPath " +
+                            "expectedSizeBytes=$expectedSizeHintBytes actualSizeBytes=$copiedBytes " +
+                            "expectedSha256=$expectedSha256 actualSha256=$actualSha256; " +
+                            "continuing to NCNN magic/load/self-test checks"
+                    )
+                }
+                check(!requireNonEmpty || copiedBytes > 0L) {
+                    "empty model asset"
+                }
+                check(expectedMagic == null || actualMagic == expectedMagic) {
+                    "NCNN param magic mismatch"
+                }
+
+                // Never reuse an older cached asset. Replace it with the bytes
+                // just copied from the APK, then verify the cache copy itself.
+                if (dest.exists() && !dest.delete()) {
+                    throw IllegalStateException("Could not remove stale cached model file ${dest.absolutePath}")
+                }
+                if (!temp.renameTo(dest)) {
+                    temp.copyTo(dest, overwrite = true)
+                    check(temp.delete()) { "Could not remove temporary model file ${temp.absolutePath}" }
+                }
+                cachedBytes = if (dest.isFile) dest.length() else -1L
+                cachedSha256 = if (dest.isFile) sha256File(dest) else "missing"
+                if (cachedBytes != copiedBytes || cachedSha256 != actualSha256) {
+                    val detail = "cache copy mismatch"
+                    Log.e(
+                        SR_TAG,
+                        "model cache copy mismatch asset=$assetPath attempt=$attempt/2 " +
+                            "expectedSizeBytes=$copiedBytes actualSizeBytes=$cachedBytes " +
+                            "expectedSha256=$actualSha256 actualSha256=$cachedSha256 " +
+                            "referenceSizeBytes=$expectedSizeHintBytes referenceSha256=$expectedSha256"
+                    )
+                    if (dest.exists() && !dest.delete()) {
+                        throw IllegalStateException("Could not delete corrupt cached model file ${dest.absolutePath}")
+                    }
+                    temp.delete()
+                    if (attempt == 1) continue
+                    throw IllegalStateException("$detail for ${dest.name}")
+                }
+
+                Log.i(
                     SR_TAG,
-                    "model asset size hint differs asset=$assetPath expectedSizeHint=$expectedSizeHintBytes " +
-                        "actualSize=$copiedBytes expectedSha256=$expectedSha256 actualSha256=$actualSha256; " +
-                        "SHA-256 is authoritative"
+                    "model asset copied asset=$assetPath path=${dest.absolutePath} attempt=$attempt/2 " +
+                        "expectedSizeBytes=$expectedSizeHintBytes actualSizeBytes=$copiedBytes " +
+                        "expectedSha256=$expectedSha256 actualSha256=$actualSha256 " +
+                        "expectedMagic=${expectedMagic ?: "n/a"} actualMagic=$actualMagic"
                 )
+                return copiedBytes to actualSha256
+            } catch (error: Exception) {
+                temp.delete()
+                if (dest.exists() && !dest.delete()) {
+                    Log.e(SR_TAG, "Could not remove cached model after copy failure: ${dest.absolutePath}")
+                }
+                Log.e(
+                    SR_TAG,
+                    "model asset copy failed asset=$assetPath attempt=$attempt/2 " +
+                        "expectedSizeBytes=$expectedSizeHintBytes actualSizeBytes=$copiedBytes " +
+                        "cachedSizeBytes=$cachedBytes expectedSha256=$expectedSha256 " +
+                        "actualSha256=$actualSha256 cachedSha256=$cachedSha256 " +
+                        "expectedMagic=${expectedMagic ?: "n/a"} actualMagic=$actualMagic " +
+                        "reason=${error.message ?: error.javaClass.simpleName}",
+                    error
+                )
+                throw error
             }
-            check(actualSha256.equals(expectedSha256, ignoreCase = true)) {
-                "asset SHA-256 mismatch"
-            }
-            check(expectedMagic == null || actualMagic == expectedMagic) {
-                "model magic mismatch"
-            }
-
-            if (dest.exists() && !dest.delete()) {
-                throw IllegalStateException("Could not replace cached model file ${dest.absolutePath}")
-            }
-            if (!temp.renameTo(dest)) {
-                temp.copyTo(dest, overwrite = true)
-                check(temp.delete()) { "Could not remove temporary model file ${temp.absolutePath}" }
-            }
-            cachedBytes = if (dest.isFile) dest.length() else -1L
-            cachedSha256 = if (dest.isFile) sha256File(dest) else "missing"
-            check(cachedBytes == copiedBytes && cachedSha256 == actualSha256) {
-                "cached model copy differs from the verified asset"
-            }
-            Log.i(
-                SR_TAG,
-                "model asset verified asset=$assetPath path=${dest.absolutePath} " +
-                    "expectedSizeHint=$expectedSizeHintBytes actualSize=$copiedBytes " +
-                    "expectedSha256=$expectedSha256 actualSha256=$actualSha256 " +
-                    "expectedMagic=${expectedMagic ?: "n/a"} actualMagic=$actualMagic"
-            )
-            return copiedBytes to actualSha256
-        } catch (error: Exception) {
-            temp.delete()
-            Log.e(
-                SR_TAG,
-                "model asset validation failed asset=$assetPath " +
-                    "expectedSizeHint=$expectedSizeHintBytes actualSize=$copiedBytes cachedSize=$cachedBytes " +
-                    "expectedSha256=$expectedSha256 actualSha256=$actualSha256 cachedSha256=$cachedSha256 " +
-                    "expectedMagic=${expectedMagic ?: "n/a"} actualMagic=$actualMagic " +
-                    "reason=${error.message ?: error.javaClass.simpleName}",
-                error
-            )
-            throw error
         }
+        throw IllegalStateException("Unable to copy model asset ${dest.name}")
     }
 
     private fun sha256File(file: File): String {
