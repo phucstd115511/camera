@@ -37,6 +37,10 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+private const val FLASH_OFF = 0
+private const val FLASH_AUTO = 1
+private const val FLASH_ON = 2
+
 /** Adapts a Handler to the Executor parameter Camera2 asks for. */
 private class HandlerExecutor(private val handler: Handler) : java.util.concurrent.Executor {
     override fun execute(command: Runnable) { handler.post(command) }
@@ -77,6 +81,8 @@ open class CameraEngine(
     private var openingCameraId: String? = null
 
     private var characteristics: CameraCharacteristics? = null
+    @Volatile private var flashMode = FLASH_OFF
+    @Volatile private var nightModeEnabled = false
 
     private val _ui = MutableStateFlow(CameraUiState())
     val ui: StateFlow<CameraUiState> = _ui.asStateFlow()
@@ -116,9 +122,11 @@ open class CameraEngine(
                 // cameraIdList() is sorted with the rear logical camera
                 // first on every device we target; open it as soon as it is
                 // known so the viewfinder is live without an extra tap.
-                val default = list.firstOrNull {
-                    it.lensFacing == CameraCharacteristics.LENS_FACING_BACK
-                } ?: list.firstOrNull()
+                val default = list.firstOrNull { it.id == _ui.value.selectedCameraId }
+                    ?: list.firstOrNull {
+                        it.lensFacing == CameraCharacteristics.LENS_FACING_BACK
+                    }
+                    ?: list.firstOrNull()
                 _ui.update { it.copy(availableCameras = list) }
                 if (default != null && cameraDevice == null && openingCameraId == null) {
                     openCameraOnCameraThread(default.id)
@@ -167,6 +175,34 @@ open class CameraEngine(
         cameraHandler.post { openCameraOnCameraThread(cameraId) }
     }
 
+    /** Switches to the next discovered lens, closing camera-owned resources first. */
+    open fun switchCamera() {
+        cameraHandler.post {
+            val currentState = _ui.value
+            if (currentState.processingState == ProcessingState.CapturingBurst ||
+                currentState.processingState == ProcessingState.AligningAndMerging ||
+                currentState.processingState == ProcessingState.EnhancingAI) {
+                return@post
+            }
+            val cameras = currentState.availableCameras
+            if (cameras.size < 2) return@post
+            val currentIndex = cameras.indexOfFirst { it.id == currentState.selectedCameraId }
+            val nextCamera = cameras[(currentIndex + 1).mod(cameras.size)]
+            if (cameraDevice?.id == nextCamera.id || openingCameraId == nextCamera.id) return@post
+
+            val oldSession = session
+            val oldDevice = cameraDevice
+            session = null
+            cameraDevice = null
+            openingCameraId = null
+            try { oldSession?.close() } catch (_: Exception) {}
+            try { oldDevice?.close() } catch (_: Exception) {}
+            try { imageReader?.close() } catch (_: Exception) {}
+            imageReader = null
+            openCameraOnCameraThread(nextCamera.id)
+        }
+    }
+
     /** Camera-thread only. Guards concurrent discovery/resume calls. */
     private fun openCameraOnCameraThread(cameraId: String) {
         if (cameraDevice != null || openingCameraId != null) return
@@ -190,7 +226,8 @@ open class CameraEngine(
                             selectedCameraId = cameraId,
                             zoomMin = getZoomMin(),
                             zoomMax = getZoomMax(),
-                            zoomRatio = getZoomMin()
+                            zoomRatio = getZoomMin(),
+                            lastError = null
                         )
                     }
                     createSession()
@@ -296,21 +333,107 @@ open class CameraEngine(
             val builder = device.createCaptureRequest(
                 CameraDevice.TEMPLATE_PREVIEW
             )
-            builder.apply {
-                previewSurface?.let { addTarget(it) }
-                // Auto-focus + auto-exposure by default
-                set(
-                    CaptureRequest.CONTROL_AF_MODE,
-                    CaptureRequest.CONTROL_AF_MODE_AUTO
-                )
-                set(
-                    CaptureRequest.CONTROL_AE_MODE,
-                    CaptureRequest.CONTROL_AE_MODE_ON
-                )
-            }
+            previewSurface?.let { builder.addTarget(it) }
+            applyCameraRequestControls(builder, isStillCapture = false)
             session.setRepeatingRequest(builder.build(), null, cameraHandler)
         } catch (e: Exception) {
             _ui.update { it.copy(lastError = "Preview request failed: ${e.message}") }
+        }
+    }
+
+    /** Applies the same camera settings to preview and still requests. */
+    private fun applyCameraRequestControls(
+        builder: CaptureRequest.Builder,
+        isStillCapture: Boolean
+    ) {
+        val ui = _ui.value
+        val manualExposure = ui.exposureTimeNs > 0 || ui.sensitivityIso > 100
+        val availableAeModes = characteristics?.get(
+            CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES
+        )
+        val flashAvailable = characteristics?.get(
+            CameraCharacteristics.FLASH_INFO_AVAILABLE
+        ) == true
+        val availableControlModes = characteristics?.get(
+            CameraCharacteristics.CONTROL_AVAILABLE_MODES
+        )
+        val availableSceneModes = characteristics?.get(
+            CameraCharacteristics.CONTROL_AVAILABLE_SCENE_MODES
+        )
+        val useNightScene = nightModeEnabled && !manualExposure && flashMode == FLASH_OFF &&
+            availableAeModes?.contains(CaptureRequest.CONTROL_AE_MODE_ON) == true &&
+            availableControlModes?.contains(CaptureRequest.CONTROL_MODE_USE_SCENE_MODE) == true &&
+            availableSceneModes?.contains(CaptureRequest.CONTROL_SCENE_MODE_NIGHT) == true
+
+        builder.set(
+            CaptureRequest.CONTROL_MODE,
+            if (useNightScene) CaptureRequest.CONTROL_MODE_USE_SCENE_MODE
+            else CaptureRequest.CONTROL_MODE_AUTO
+        )
+        if (useNightScene) {
+            builder.set(
+                CaptureRequest.CONTROL_SCENE_MODE,
+                CaptureRequest.CONTROL_SCENE_MODE_NIGHT
+            )
+        }
+
+        val desiredAeMode = when {
+            manualExposure -> CaptureRequest.CONTROL_AE_MODE_OFF
+            flashMode == FLASH_AUTO -> CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH
+            flashMode == FLASH_ON -> CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH
+            else -> CaptureRequest.CONTROL_AE_MODE_ON
+        }
+        val aeMode = when {
+            availableAeModes == null -> desiredAeMode
+            desiredAeMode in availableAeModes -> desiredAeMode
+            CaptureRequest.CONTROL_AE_MODE_ON in availableAeModes -> CaptureRequest.CONTROL_AE_MODE_ON
+            else -> availableAeModes.firstOrNull() ?: CaptureRequest.CONTROL_AE_MODE_ON
+        }
+        builder.set(CaptureRequest.CONTROL_AE_MODE, aeMode)
+        builder.set(
+            CaptureRequest.CONTROL_AF_MODE,
+            when (ui.focusMode) {
+                FocusMode.Auto -> CaptureRequest.CONTROL_AF_MODE_AUTO
+                FocusMode.Locked, FocusMode.Manual -> CaptureRequest.CONTROL_AF_MODE_OFF
+            }
+        )
+        if (ui.focusMode == FocusMode.Manual) {
+            builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, ui.focusDistance)
+        }
+
+        if (manualExposure) {
+            if (ui.exposureTimeNs > 0) {
+                builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, ui.exposureTimeNs)
+            }
+            if (ui.sensitivityIso > 100) {
+                builder.set(CaptureRequest.SENSOR_SENSITIVITY, ui.sensitivityIso)
+            }
+        } else {
+            // If the camera lacks a dedicated Night scene, nudge auto exposure
+            // brighter by one compensation step while retaining the user's EV.
+            val nightBias = if (nightModeEnabled && !useNightScene) 0.1f else 0f
+            val requestedCompensation = ((ui.evCompensation + nightBias) * 10).toInt()
+            val compensationRange = characteristics?.get(
+                CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE
+            )
+            val compensation = compensationRange?.let {
+                requestedCompensation.coerceIn(it.lower, it.upper)
+            } ?: requestedCompensation
+            builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, compensation)
+        }
+
+        // Most devices expose flash through AE modes. Use torch/single-flash as
+        // a fallback for devices that have a flash unit but no always-flash AE.
+        if (flashMode == FLASH_ON && flashAvailable &&
+            (manualExposure || aeMode != CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH)) {
+            builder.set(
+                CaptureRequest.FLASH_MODE,
+                if (isStillCapture && manualExposure) CaptureRequest.FLASH_MODE_SINGLE
+                else CaptureRequest.FLASH_MODE_TORCH
+            )
+        }
+        if (Build.VERSION.SDK_INT >= 30) {
+            builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, ui.zoomRatio)
         }
     }
 
@@ -318,45 +441,18 @@ open class CameraEngine(
     open fun setZoom(ratio: Float) {
         val clamped = ratio.coerceIn(getZoomMin(), getZoomMax())
         _ui.update { it.copy(zoomRatio = clamped) }
-        applyZoomToSession(clamped)
+        applyZoomToSession()
     }
 
-    private fun applyZoomToSession(ratio: Float) {
+    private fun applyZoomToSession() {
         val session = session ?: return
         val device = cameraDevice ?: return
         try {
             val builder = device.createCaptureRequest(
                 CameraDevice.TEMPLATE_PREVIEW
             )
-            builder.apply {
-                previewSurface?.let { addTarget(it) }
-                if (Build.VERSION.SDK_INT >= 30) {
-                    set(CaptureRequest.CONTROL_ZOOM_RATIO, ratio)
-                }
-                set(
-                    CaptureRequest.CONTROL_AF_MODE,
-                    when (_ui.value.focusMode) {
-                        FocusMode.Auto -> CaptureRequest.CONTROL_AF_MODE_AUTO
-                        FocusMode.Locked -> CaptureRequest.CONTROL_AF_MODE_OFF
-                        FocusMode.Manual -> CaptureRequest.CONTROL_AF_MODE_OFF
-                    }
-                )
-                set(
-                    CaptureRequest.CONTROL_AE_MODE,
-                    if (_ui.value.exposureTimeNs > 0 || _ui.value.sensitivityIso > 100)
-                        CaptureRequest.CONTROL_AE_MODE_OFF
-                    else
-                        CaptureRequest.CONTROL_AE_MODE_ON
-                )
-                if (_ui.value.exposureTimeNs > 0)
-                    set(CaptureRequest.SENSOR_EXPOSURE_TIME, _ui.value.exposureTimeNs)
-                if (_ui.value.sensitivityIso > 100)
-                    set(CaptureRequest.SENSOR_SENSITIVITY, _ui.value.sensitivityIso)
-                set(
-                    CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION,
-                    (_ui.value.evCompensation * 10).toInt()
-                )
-            }
+            previewSurface?.let { builder.addTarget(it) }
+            applyCameraRequestControls(builder, isStillCapture = false)
             session.setRepeatingRequest(builder.build(), null, cameraHandler)
         } catch (e: Exception) {
             _ui.update { it.copy(lastError = "Zoom/param apply failed: ${e.message}") }
@@ -365,7 +461,7 @@ open class CameraEngine(
 
     open fun setFocusMode(mode: FocusMode) {
         _ui.update { it.copy(focusMode = mode) }
-        applyZoomToSession(_ui.value.zoomRatio)
+        applyZoomToSession()
     }
 
     open fun setManualFocus(distance: Float) {
@@ -378,21 +474,22 @@ open class CameraEngine(
             val builder = device.createCaptureRequest(
                 CameraDevice.TEMPLATE_PREVIEW
             )
-            builder.apply {
-                previewSurface?.let { addTarget(it) }
-                set(
-                    CaptureRequest.CONTROL_AF_MODE,
-                    CaptureRequest.CONTROL_AF_MODE_OFF
-                )
-                set(
-                    CaptureRequest.LENS_FOCUS_DISTANCE,
-                    clamped
-                )
-            }
+            previewSurface?.let { builder.addTarget(it) }
+            applyCameraRequestControls(builder, isStillCapture = false)
             session.setRepeatingRequest(builder.build(), null, cameraHandler)
         } catch (e: Exception) {
             _ui.update { it.copy(lastError = "Manual focus failed: ${e.message}") }
         }
+    }
+
+    open fun setFlashMode(mode: Int) {
+        flashMode = mode.coerceIn(FLASH_OFF, FLASH_ON)
+        cameraHandler.post { applyZoomToSession() }
+    }
+
+    open fun setNightMode(enabled: Boolean) {
+        nightModeEnabled = enabled
+        cameraHandler.post { applyZoomToSession() }
     }
 
     open fun setExposure(timeNs: Long, iso: Int, ev: Float) {
@@ -406,7 +503,7 @@ open class CameraEngine(
                 evText = if (ev == 0f) "0.0" else "%+.1f".format(ev)
             )
         }
-        applyZoomToSession(_ui.value.zoomRatio)
+        applyZoomToSession()
     }
 
     open fun setBurstCount(count: Int) {
@@ -472,36 +569,8 @@ open class CameraEngine(
         cameraHandler.post {
             try {
                 val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
-                builder.apply {
-                    addTarget(reader.surface)
-                    set(
-                        CaptureRequest.CONTROL_AF_MODE,
-                        when (_ui.value.focusMode) {
-                            FocusMode.Auto -> CaptureRequest.CONTROL_AF_MODE_AUTO
-                            FocusMode.Locked, FocusMode.Manual -> CaptureRequest.CONTROL_AF_MODE_OFF
-                        }
-                    )
-                    val manual = _ui.value.exposureTimeNs > 0 ||
-                        _ui.value.sensitivityIso > 100
-                    set(
-                        CaptureRequest.CONTROL_AE_MODE,
-                        if (manual) CaptureRequest.CONTROL_AE_MODE_OFF
-                        else CaptureRequest.CONTROL_AE_MODE_ON
-                    )
-                    if (_ui.value.exposureTimeNs > 0) {
-                        set(CaptureRequest.SENSOR_EXPOSURE_TIME, _ui.value.exposureTimeNs)
-                    }
-                    if (_ui.value.sensitivityIso > 100) {
-                        set(CaptureRequest.SENSOR_SENSITIVITY, _ui.value.sensitivityIso)
-                    }
-                    set(
-                        CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION,
-                        (_ui.value.evCompensation * 10).toInt()
-                    )
-                    if (Build.VERSION.SDK_INT >= 30) {
-                        set(CaptureRequest.CONTROL_ZOOM_RATIO, _ui.value.zoomRatio)
-                    }
-                }
+                builder.addTarget(reader.surface)
+                applyCameraRequestControls(builder, isStillCapture = true)
                 val request = builder.build()
                 repeat(count) { captureSession.capture(request, null, cameraHandler) }
             } catch (error: Exception) {

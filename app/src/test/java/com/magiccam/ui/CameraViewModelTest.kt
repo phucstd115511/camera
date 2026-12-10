@@ -16,7 +16,13 @@ class CameraViewModelLogicTest {
     private class StubEngine : CameraEngine(null) {
         val zoomCalls = mutableListOf<Float>()
         val burstCalls = mutableListOf<Int>()
+        val flashModes = mutableListOf<Int>()
+        val nightModes = mutableListOf<Boolean>()
+        var switchCameraCalls = 0
         override fun setZoom(ratio: Float) { zoomCalls.add(ratio) }
+        override fun switchCamera() { switchCameraCalls++ }
+        override fun setFlashMode(mode: Int) { flashModes.add(mode) }
+        override fun setNightMode(enabled: Boolean) { nightModes.add(enabled) }
         override fun setBurstCount(count: Int) { burstCalls.add(count) }
         override fun captureBurst(onResult: (CaptureResult) -> Unit) {
             onResult(CaptureResult(framesUsed = 3, processingMs = 1234, sourcePath = "/tmp/orig.jpg"))
@@ -29,6 +35,26 @@ class CameraViewModelLogicTest {
         val vm = CameraViewModel(engine)
         vm.setZoom(4.2f)
         assertThat(engine.zoomCalls).containsExactly(4.2f)
+    }
+
+    @Test
+    fun switchCamera_delegatesToEngine() {
+        val engine = StubEngine()
+        val vm = CameraViewModel(engine)
+        vm.switchCamera()
+        assertThat(engine.switchCameraCalls).isEqualTo(1)
+    }
+
+    @Test
+    fun cameraPreferences_delegateToEngine() {
+        val engine = StubEngine()
+        val vm = CameraViewModel(engine)
+
+        vm.setFlashMode(2)
+        vm.setNightMode(true)
+
+        assertThat(engine.flashModes).containsExactly(2)
+        assertThat(engine.nightModes).containsExactly(true)
     }
 
     @Test
@@ -46,6 +72,7 @@ class CameraViewModelLogicTest {
         val vm = CameraViewModel(StubEngine())
         vm.captureBurst()
         assertThat(vm.capture.value?.framesUsed).isEqualTo(3)
+        assertThat(vm.lastCapture.value?.sourcePath).isEqualTo("/tmp/orig.jpg")
     }
 
     @Test

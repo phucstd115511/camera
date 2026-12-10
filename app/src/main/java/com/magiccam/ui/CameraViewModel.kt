@@ -31,6 +31,10 @@ class CameraViewModel(val engine: CameraEngine?) : ViewModel() {
     /** Latest finished capture; the UI consumes it to open Review. */
     val capture: StateFlow<CaptureResult?> = _capture.asStateFlow()
 
+    private val _lastCapture = MutableStateFlow<CaptureResult?>(null)
+    /** Most recent usable photo, retained when the user returns from Review. */
+    val lastCapture: StateFlow<CaptureResult?> = _lastCapture.asStateFlow()
+
     /** Clears [capture] once the UI has navigated, so it fires once. */
     fun consumeCapture() { _capture.value = null }
 
@@ -43,6 +47,12 @@ class CameraViewModel(val engine: CameraEngine?) : ViewModel() {
     fun discoverCameras() = engine?.discoverCameras()
 
     fun openCamera(id: String) = engine?.openCamera(id)
+
+    fun switchCamera() = engine?.switchCamera()
+
+    fun setFlashMode(mode: Int) = engine?.setFlashMode(mode)
+
+    fun setNightMode(enabled: Boolean) = engine?.setNightMode(enabled)
 
     fun setZoom(ratio: Float) = engine?.setZoom(ratio)
 
@@ -69,6 +79,9 @@ class CameraViewModel(val engine: CameraEngine?) : ViewModel() {
 
     private fun onCaptureResult(result: CaptureResult) {
         busy.set(false)
+        if (result.sourcePath.isNotBlank() || result.enhancedPath.isNotBlank()) {
+            _lastCapture.value = result
+        }
         _capture.value = result
         // Engine already published Done/Error; only the no-engine path needs
         // to update state here.
