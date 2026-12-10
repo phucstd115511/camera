@@ -25,7 +25,8 @@ data class CameraUiState(
     val lastError: String? = null,
     val availableCameras: List<CameraDescriptor> = emptyList(),
     val selectedCameraId: String = "",
-    val previewSize: Size = Size(1920, 1080)
+    val previewSize: Size = Size(1920, 1080),
+    val sensorOrientation: Int = 90 // clockwise degrees from sensor to device display
 )
 
 enum class FocusMode { Auto, Manual, Locked }

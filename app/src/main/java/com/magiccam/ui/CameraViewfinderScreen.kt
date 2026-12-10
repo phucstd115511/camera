@@ -1,11 +1,13 @@
 package com.magiccam.ui
 
 import android.graphics.BitmapFactory
+import android.hardware.camera2.CameraCharacteristics
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -60,6 +62,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -69,6 +72,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -87,6 +91,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.max
+import kotlin.math.sin
 
 private val PureBlack = Color(0xFF000000)
 private val CameraPill = Color(0xFF17181C)
@@ -110,6 +118,10 @@ fun CameraViewfinderScreen(
     var countdown by rememberSaveable { mutableIntStateOf(0) }
     var timerRunning by rememberSaveable { mutableStateOf(false) }
     val coroutineScope = rememberCoroutineScope()
+    val lensFacing = state.availableCameras
+        .firstOrNull { it.id == state.selectedCameraId }
+        ?.lensFacing ?: CameraCharacteristics.LENS_FACING_BACK
+    val latestZoomState = rememberUpdatedState(state.zoomRatio)
 
     LaunchedEffect(flashMode) { vm.setFlashMode(flashMode) }
     LaunchedEffect(nightModeOn) { vm.setNightMode(nightModeOn) }
@@ -138,111 +150,168 @@ fun CameraViewfinderScreen(
     }
 
     Box(modifier = Modifier.fillMaxSize().background(PureBlack)) {
-        AndroidView(
-            factory = { ctx ->
-                android.view.TextureView(ctx).apply {
-                    surfaceTextureListener = object : android.view.TextureView.SurfaceTextureListener {
-                        override fun onSurfaceTextureAvailable(
-                            surfaceTexture: android.graphics.SurfaceTexture,
-                            width: Int,
-                            height: Int
-                        ) {
-                            val previewSize = engine.ui.value.previewSize
-                            surfaceTexture.setDefaultBufferSize(previewSize.width, previewSize.height)
-                            engine.attachSurface(android.view.Surface(surfaceTexture), surfaceTexture)
+        Column(Modifier.fillMaxSize()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .background(PureBlack)
+            ) {
+                AndroidView(
+                    factory = { ctx ->
+                        val textureView = android.view.TextureView(ctx)
+                        textureView.surfaceTextureListener =
+                            object : android.view.TextureView.SurfaceTextureListener {
+                                override fun onSurfaceTextureAvailable(
+                                    surfaceTexture: android.graphics.SurfaceTexture,
+                                    width: Int,
+                                    height: Int
+                                ) {
+                                    val rotation = textureView.display?.rotation
+                                        ?: android.view.Surface.ROTATION_0
+                                    engine.attachSurface(
+                                        android.view.Surface(surfaceTexture),
+                                        surfaceTexture,
+                                        width,
+                                        height,
+                                        rotation
+                                    )
+                                    configurePreviewTransform(
+                                        textureView,
+                                        engine.ui.value.previewSize,
+                                        engine.ui.value.sensorOrientation,
+                                        lensFacing
+                                    )
+                                }
+
+                                override fun onSurfaceTextureSizeChanged(
+                                    surfaceTexture: android.graphics.SurfaceTexture,
+                                    width: Int,
+                                    height: Int
+                                ) {
+                                    val rotation = textureView.display?.rotation
+                                        ?: android.view.Surface.ROTATION_0
+                                    engine.updatePreviewViewport(width, height, rotation)
+                                    configurePreviewTransform(
+                                        textureView,
+                                        engine.ui.value.previewSize,
+                                        engine.ui.value.sensorOrientation,
+                                        lensFacing
+                                    )
+                                }
+
+                                override fun onSurfaceTextureDestroyed(
+                                    surfaceTexture: android.graphics.SurfaceTexture
+                                ): Boolean {
+                                    engine.detachSurface()
+                                    return true
+                                }
+
+                                override fun onSurfaceTextureUpdated(
+                                    surfaceTexture: android.graphics.SurfaceTexture
+                                ) = Unit
+                            }
+                        textureView
+                    },
+                    update = { textureView ->
+                        configurePreviewTransform(
+                            textureView,
+                            state.previewSize,
+                            state.sensorOrientation,
+                            lensFacing
+                        )
+                    },
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .pointerInput(state.zoomMin, state.zoomMax) {
+                            var gestureZoom = latestZoomState.value
+                            detectTransformGestures { _, _, zoomChange, _ ->
+                                if (state.zoomMax > state.zoomMin && zoomChange != 1f) {
+                                    gestureZoom = (gestureZoom * zoomChange)
+                                        .coerceIn(state.zoomMin, state.zoomMax)
+                                    vm.setZoom(gestureZoom)
+                                }
+                            }
                         }
+                )
 
-                        override fun onSurfaceTextureSizeChanged(
-                            surfaceTexture: android.graphics.SurfaceTexture,
-                            width: Int,
-                            height: Int
-                        ) = Unit
-
-                        override fun onSurfaceTextureDestroyed(
-                            surfaceTexture: android.graphics.SurfaceTexture
-                        ): Boolean {
-                            engine.detachSurface()
-                            return true
-                        }
-
-                        override fun onSurfaceTextureUpdated(
-                            surfaceTexture: android.graphics.SurfaceTexture
-                        ) = Unit
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .height(116.dp)
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(
+                                    PureBlack.copy(alpha = 0.94f),
+                                    PureBlack.copy(alpha = 0f)
+                                )
+                            )
+                        )
+                )
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .height(100.dp)
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(
+                                    PureBlack.copy(alpha = 0f),
+                                    PureBlack.copy(alpha = 0.65f)
+                                )
+                            )
+                        )
+                )
+                ZoomControl(
+                    state = state,
+                    onZoomChanged = { vm.setZoom(it) },
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp)
+                )
+                CameraTopBar(
+                    burstCount = state.burstCount,
+                    flashMode = flashMode,
+                    onSettings = { settingsOpen = true },
+                    onFlash = { flashMode = (flashMode + 1) % 3 },
+                    modifier = Modifier.align(Alignment.TopCenter)
+                )
+                if (countdown > 0) {
+                    Surface(
+                        modifier = Modifier.align(Alignment.Center),
+                        shape = CircleShape,
+                        color = PureBlack.copy(alpha = 0.58f)
+                    ) {
+                        Text(
+                            countdown.toString(),
+                            modifier = Modifier.padding(horizontal = 30.dp, vertical = 14.dp),
+                            color = Color.White,
+                            fontSize = 42.sp,
+                            fontWeight = FontWeight.Light
+                        )
                     }
                 }
-            },
-            modifier = Modifier.fillMaxSize()
-        )
+                ProcessingBanner(state)
+            }
 
-        // Subtle scrims keep the controls legible without putting a grid over the photo.
-        Box(
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .fillMaxWidth()
-                .height(116.dp)
-                .background(
-                    Brush.verticalGradient(
-                        colors = listOf(PureBlack.copy(alpha = 0.94f), PureBlack.copy(alpha = 0f))
-                    )
-                )
-        )
-        Box(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .height(300.dp)
-                .background(
-                    Brush.verticalGradient(
-                        colors = listOf(PureBlack.copy(alpha = 0f), PureBlack.copy(alpha = 0.9f))
-                    )
-                )
-        )
-
-        CameraTopBar(
-            burstCount = state.burstCount,
-            flashMode = flashMode,
-            onSettings = { settingsOpen = true },
-            onFlash = { flashMode = (flashMode + 1) % 3 },
-            modifier = Modifier.align(Alignment.TopCenter)
-        )
-
-        Column(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .background(PureBlack)
-                .navigationBarsPadding()
-                .padding(top = 16.dp, bottom = 12.dp)
-        ) {
-            CaptureControls(
-                captureEnabled = !busy && !timerRunning,
-                lastCapture = lastCapture,
-                onSwitchCamera = { vm.switchCamera() },
-                canSwitchCamera = state.availableCameras.size > 1 && !busy,
-                onCapture = captureAction,
-                onOpenLastCapture = onOpenLastCapture
-            )
-            Spacer(Modifier.height(16.dp))
-            PhotoModeSelector()
-        }
-
-        if (countdown > 0) {
-            Surface(
-                modifier = Modifier.align(Alignment.Center),
-                shape = CircleShape,
-                color = PureBlack.copy(alpha = 0.58f)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(PureBlack)
+                    .navigationBarsPadding()
+                    .padding(top = 10.dp, bottom = 12.dp)
             ) {
-                Text(
-                    countdown.toString(),
-                    modifier = Modifier.padding(horizontal = 30.dp, vertical = 14.dp),
-                    color = Color.White,
-                    fontSize = 42.sp,
-                    fontWeight = FontWeight.Light
+                CaptureControls(
+                    captureEnabled = !busy && !timerRunning,
+                    lastCapture = lastCapture,
+                    onSwitchCamera = { vm.switchCamera() },
+                    canSwitchCamera = state.availableCameras.size > 1 && !busy,
+                    onCapture = captureAction,
+                    onOpenLastCapture = onOpenLastCapture
                 )
+                Spacer(Modifier.height(12.dp))
+                PhotoModeSelector()
             }
         }
-
-        ProcessingBanner(state)
 
         if (settingsOpen) {
             CameraSettingsDialog(
@@ -330,6 +399,82 @@ private fun TopCircleButton(
                 contentDescription = contentDescription,
                 tint = Color.White,
                 modifier = Modifier.size(23.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun ZoomControl(
+    state: CameraUiState,
+    onZoomChanged: (Float) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val canZoom = state.zoomMax > state.zoomMin
+    val minZoom = if (canZoom) state.zoomMin else 1f
+    val maxZoom = if (canZoom) state.zoomMax else 2f
+    val displayedZoom = if (canZoom) state.zoomRatio.coerceIn(minZoom, maxZoom) else state.zoomRatio
+
+    Row(
+        modifier = modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.Center
+    ) {
+        Surface(
+            shape = CircleShape,
+            color = CameraPill.copy(alpha = 0.92f),
+            border = androidx.compose.foundation.BorderStroke(1.dp, Color.White.copy(alpha = 0.14f))
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                ZoomStepButton("−", canZoom && displayedZoom > minZoom) {
+                    onZoomChanged((displayedZoom - 0.5f).coerceAtLeast(minZoom))
+                }
+                Slider(
+                    value = displayedZoom,
+                    onValueChange = onZoomChanged,
+                    valueRange = minZoom..maxZoom,
+                    enabled = canZoom,
+                    modifier = Modifier.width(142.dp),
+                    colors = SliderDefaults.colors(
+                        thumbColor = Color.White,
+                        activeTrackColor = Color.White,
+                        inactiveTrackColor = Color.White.copy(alpha = 0.28f)
+                    )
+                )
+                Text(
+                    "%.1f×".format(displayedZoom),
+                    modifier = Modifier.width(42.dp),
+                    color = Color.White,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                )
+                ZoomStepButton("+", canZoom && displayedZoom < maxZoom) {
+                    onZoomChanged((displayedZoom + 0.5f).coerceAtMost(maxZoom))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ZoomStepButton(label: String, enabled: Boolean, onClick: () -> Unit) {
+    Surface(
+        modifier = Modifier
+            .size(30.dp)
+            .clickable(enabled = enabled, onClick = onClick)
+            .semantics { contentDescription = if (label == "+") "Tăng zoom" else "Giảm zoom" },
+        shape = CircleShape,
+        color = Color.Transparent
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Text(
+                label,
+                color = Color.White.copy(alpha = if (enabled) 1f else 0.4f),
+                fontSize = 21.sp,
+                fontWeight = FontWeight.Light
             )
         }
     }
@@ -453,7 +598,30 @@ private fun decodeSmallThumbnail(path: String): ImageBitmap? = runCatching {
         var sampleSize = 1
         while (longestSide / sampleSize > 192) sampleSize *= 2
         val options = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-        BitmapFactory.decodeFile(path, options)?.asImageBitmap()
+        val bitmap = BitmapFactory.decodeFile(path, options) ?: return@runCatching null
+        val orientation = runCatching {
+            android.media.ExifInterface(path).getAttributeInt(
+                android.media.ExifInterface.TAG_ORIENTATION,
+                android.media.ExifInterface.ORIENTATION_NORMAL
+            )
+        }.getOrDefault(android.media.ExifInterface.ORIENTATION_NORMAL)
+        val rotation = when (orientation) {
+            android.media.ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+            android.media.ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+            android.media.ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+            else -> 0f
+        }
+        val oriented = if (rotation == 0f) bitmap else android.graphics.Bitmap.createBitmap(
+            bitmap,
+            0,
+            0,
+            bitmap.width,
+            bitmap.height,
+            android.graphics.Matrix().apply { postRotate(rotation) },
+            true
+        )
+        if (oriented !== bitmap) bitmap.recycle()
+        oriented.asImageBitmap()
     } else {
         null
     }
@@ -852,6 +1020,63 @@ private fun BurstStrip(state: CameraUiState, vm: CameraViewModel) {
             }
         }
     }
+}
+
+private fun configurePreviewTransform(
+    textureView: android.view.TextureView,
+    previewSize: com.magiccam.domain.Size,
+    sensorOrientation: Int,
+    lensFacing: Int
+) {
+    val viewWidth = textureView.width.toFloat()
+    val viewHeight = textureView.height.toFloat()
+    if (viewWidth <= 0f || viewHeight <= 0f || previewSize.width <= 0 || previewSize.height <= 0) {
+        return
+    }
+
+    val displayDegrees = when (textureView.display?.rotation ?: android.view.Surface.ROTATION_0) {
+        android.view.Surface.ROTATION_90 -> 90
+        android.view.Surface.ROTATION_180 -> 180
+        android.view.Surface.ROTATION_270 -> 270
+        else -> 0
+    }
+    val rotationDegrees = if (lensFacing == CameraCharacteristics.LENS_FACING_FRONT) {
+        (sensorOrientation + displayDegrees) % 360
+    } else {
+        (sensorOrientation - displayDegrees + 360) % 360
+    }
+    val radians = Math.toRadians(rotationDegrees.toDouble())
+    val cosTheta = cos(radians)
+    val sinTheta = sin(radians)
+    val sourceWidth = previewSize.width.toDouble()
+    val sourceHeight = previewSize.height.toDouble()
+    val rotatedWidth = abs(cosTheta) * sourceWidth + abs(sinTheta) * sourceHeight
+    val rotatedHeight = abs(sinTheta) * sourceWidth + abs(cosTheta) * sourceHeight
+    val scale = max(viewWidth.toDouble() / rotatedWidth, viewHeight.toDouble() / rotatedHeight)
+    // TextureView lays the buffer into its local view bounds before applying
+    // this matrix. Undo that initial non-uniform stretch, then apply the
+    // source-to-view rotation/center-crop transform in view coordinates.
+    val sourceToViewX = sourceWidth / viewWidth
+    val sourceToViewY = sourceHeight / viewHeight
+    val a = (cosTheta * scale * sourceToViewX).toFloat()
+    val b = (sinTheta * scale * sourceToViewX).toFloat()
+    val c = (-sinTheta * scale * sourceToViewY).toFloat()
+    val d = (cosTheta * scale * sourceToViewY).toFloat()
+    val viewCenterX = viewWidth / 2f
+    val viewCenterY = viewHeight / 2f
+    val translateX = viewCenterX - a * viewCenterX - c * viewCenterY
+    val translateY = viewCenterY - b * viewCenterX - d * viewCenterY
+
+    val matrix = android.graphics.Matrix().apply {
+        setValues(
+            floatArrayOf(
+                a, c, translateX,
+                b, d, translateY,
+                0f, 0f, 1f
+            )
+        )
+    }
+    textureView.setTransform(matrix)
 }
 
 private fun flashIcon(mode: Int) = when (mode) {

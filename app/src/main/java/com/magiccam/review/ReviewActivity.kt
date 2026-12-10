@@ -392,13 +392,40 @@ private fun decodeCapped(path: String): Bitmap? {
         ) {
             sample *= 2
         }
-        BitmapFactory.decodeFile(
+        val decoded = BitmapFactory.decodeFile(
             path,
             BitmapFactory.Options().apply {
                 inSampleSize = sample
                 inPreferredConfig = Bitmap.Config.ARGB_8888
             }
-        )
+        ) ?: return@runCatching null
+        val orientation = runCatching {
+            android.media.ExifInterface(path).getAttributeInt(
+                android.media.ExifInterface.TAG_ORIENTATION,
+                android.media.ExifInterface.ORIENTATION_NORMAL
+            )
+        }.getOrDefault(android.media.ExifInterface.ORIENTATION_NORMAL)
+        val rotation = when (orientation) {
+            android.media.ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+            android.media.ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+            android.media.ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+            else -> 0f
+        }
+        if (rotation == 0f) {
+            decoded
+        } else {
+            val oriented = Bitmap.createBitmap(
+                decoded,
+                0,
+                0,
+                decoded.width,
+                decoded.height,
+                android.graphics.Matrix().apply { postRotate(rotation) },
+                true
+            )
+            if (oriented !== decoded) decoded.recycle()
+            oriented
+        }
     }.getOrNull()
 }
 
