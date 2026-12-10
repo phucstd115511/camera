@@ -25,9 +25,15 @@ data class CameraUiState(
     val lastError: String? = null,
     val availableCameras: List<CameraDescriptor> = emptyList(),
     val selectedCameraId: String = "",
-    val previewSize: Size = Size(1920, 1080),
-    val sensorOrientation: Int = 90 // clockwise degrees from sensor to device display
+    val cameraReady: Boolean = false,
+    val hasFlashUnit: Boolean = false,
+    val captureMode: CaptureMode = CaptureMode.Photo,
+    val isRecording: Boolean = false,
+    val lastVideoUri: String? = null,
+    val lastVideoTimestampMs: Long = 0
 )
+
+enum class CaptureMode { Photo, Video }
 
 enum class FocusMode { Auto, Manual, Locked }
 
@@ -42,13 +48,8 @@ enum class ProcessingState {
 
 data class CameraDescriptor(
     val id: String,
-    val lensFacing: Int,        // CameraCharacteristics.LENS_FACING_FRONT/BACK
-    val logicalGroupIds: List<Int>,
-    val hasPhysicalLens: Boolean,
-    val zoomRatioMax: Float
+    val lensFacing: Int // CameraCharacteristics.LENS_FACING_FRONT/BACK
 )
-
-data class Size(val width: Int, val height: Int)
 
 /**
  * Result of a capture session, handed to the review screen.
@@ -71,5 +72,6 @@ data class CaptureResult(
     val exposureTimeNs: Long = 0,
     val sensitivityIso: Int = 0,
     val evCompensation: Float = 0.0f,
-    val timestampMs: Long = System.currentTimeMillis()
+    val timestampMs: Long = System.currentTimeMillis(),
+    val mediaStoreUri: String = ""
 ) : Parcelable

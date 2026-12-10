@@ -51,6 +51,8 @@ import androidx.core.view.WindowInsetsControllerCompat
 import com.magiccam.R
 import com.magiccam.domain.CaptureResult
 import com.magiccam.ui.theme.ZoomForgeTheme
+import com.magiccam.util.applyExifOrientation
+import com.magiccam.util.exifRotationDegrees
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -163,7 +165,11 @@ class ReviewActivity : ComponentActivity() {
                                     saving = true
                                     lifecycleScope.launch {
                                         val success = withContext(Dispatchers.IO) {
-                                            saveToMediaStore(path)
+                                            if (result.mediaStoreUri.isNotBlank()) {
+                                                replaceMediaStorePhoto(result.mediaStoreUri, path)
+                                            } else {
+                                                saveToMediaStore(path)
+                                            }
                                         }
                                         saving = false
                                         saved = success
@@ -207,19 +213,69 @@ class ReviewActivity : ComponentActivity() {
         }
     }
 
-    /** Copies the result into the public Pictures/ZoomForge Cam collection. */
+    /** Replaces the camera's existing MediaStore item with the chosen review result. */
+    private fun replaceMediaStorePhoto(uriString: String, path: String): Boolean {
+        val source = File(path)
+        if (!source.isFile) return false
+        return try {
+            val uri = Uri.parse(uriString)
+            val output = contentResolver.openOutputStream(uri, "wt")
+                ?: throw IllegalStateException("Could not open captured photo")
+            output.use { stream -> source.inputStream().use { it.copyTo(stream) } }
+            if (Build.VERSION.SDK_INT >= 29) {
+                contentResolver.update(
+                    uri,
+                    ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },
+                    null,
+                    null
+                )
+            }
+            runCatching {
+                contentResolver.update(
+                    uri,
+                    ContentValues().apply {
+                        put(MediaStore.Images.Media.ORIENTATION, exifRotationDegrees(path))
+                    },
+                    null,
+                    null
+                )
+            }.onFailure { error ->
+                Log.w("ZoomForge/Review", "Could not update photo orientation metadata", error)
+            }
+            true
+        } catch (error: Exception) {
+            Log.e("ZoomForge/Review", "Could not update captured photo", error)
+            false
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun legacyPicturesPath(displayName: String): String {
+        val directory = File(
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
+            "TenApp"
+        )
+        if (!directory.isDirectory && !directory.mkdirs()) {
+            Log.w("ZoomForge/Review", "Could not create legacy photo directory: ${directory.absolutePath}")
+        }
+        return File(directory, displayName).absolutePath
+    }
+
+    /** Copies the result into the public Pictures/TenApp collection. */
     private fun saveToMediaStore(path: String): Boolean {
         val source = File(path)
         if (!source.isFile) return false
 
+        val displayName = "ZoomForge_${System.currentTimeMillis()}.jpg"
         val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME,
-                "ZoomForge_${System.currentTimeMillis()}.jpg")
+            put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
             put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
             if (Build.VERSION.SDK_INT >= 29) {
                 put(MediaStore.Images.Media.RELATIVE_PATH,
-                    "${Environment.DIRECTORY_PICTURES}/ZoomForge Cam")
+                    "${Environment.DIRECTORY_PICTURES}/TenApp")
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
+            } else {
+                put(MediaStore.Images.Media.DATA, legacyPicturesPath(displayName))
             }
         }
 
@@ -239,6 +295,18 @@ class ReviewActivity : ComponentActivity() {
                 if (contentResolver.update(insertedUri, publish, null, null) <= 0) {
                     throw IllegalStateException("Could not publish saved photo")
                 }
+            }
+            runCatching {
+                contentResolver.update(
+                    insertedUri,
+                    ContentValues().apply {
+                        put(MediaStore.Images.Media.ORIENTATION, exifRotationDegrees(path))
+                    },
+                    null,
+                    null
+                )
+            }.onFailure { error ->
+                Log.w("ZoomForge/Review", "Could not update saved photo orientation metadata", error)
             }
             true
         } catch (error: Exception) {
@@ -405,27 +473,7 @@ private fun decodeCapped(path: String): Bitmap? {
                 android.media.ExifInterface.ORIENTATION_NORMAL
             )
         }.getOrDefault(android.media.ExifInterface.ORIENTATION_NORMAL)
-        val rotation = when (orientation) {
-            android.media.ExifInterface.ORIENTATION_ROTATE_90 -> 90f
-            android.media.ExifInterface.ORIENTATION_ROTATE_180 -> 180f
-            android.media.ExifInterface.ORIENTATION_ROTATE_270 -> 270f
-            else -> 0f
-        }
-        if (rotation == 0f) {
-            decoded
-        } else {
-            val oriented = Bitmap.createBitmap(
-                decoded,
-                0,
-                0,
-                decoded.width,
-                decoded.height,
-                android.graphics.Matrix().apply { postRotate(rotation) },
-                true
-            )
-            if (oriented !== decoded) decoded.recycle()
-            oriented
-        }
+        applyExifOrientation(decoded, orientation)
     }.getOrNull()
 }
 

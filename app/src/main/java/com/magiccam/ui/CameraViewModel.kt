@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import com.magiccam.camera.CameraEngine
 import com.magiccam.domain.CameraUiState
+import com.magiccam.domain.CaptureMode
 import com.magiccam.domain.CaptureResult
 import com.magiccam.domain.ProcessingState
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -17,7 +18,7 @@ private const val TAG = "MagicCam/VM"
 
 /**
  * Holds the [CameraUiState] and orchestrates capture → native handoff.
- * The heavy lifting (Camera2 callbacks, native JNI) runs off the UI thread;
+ * The heavy lifting (CameraX callbacks, native JNI) runs off the UI thread;
  * this ViewModel only mutates state from the main dispatcher.
  */
 class CameraViewModel(val engine: CameraEngine?) : ViewModel() {
@@ -49,6 +50,16 @@ class CameraViewModel(val engine: CameraEngine?) : ViewModel() {
     fun openCamera(id: String) = engine?.openCamera(id)
 
     fun switchCamera() = engine?.switchCamera()
+
+    fun setCaptureMode(mode: CaptureMode) = engine?.setCaptureMode(mode)
+
+    fun startVideo() {
+        engine?.startVideo()
+    }
+
+    fun stopVideo() {
+        engine?.stopVideo()
+    }
 
     fun setFlashMode(mode: Int) = engine?.setFlashMode(mode)
 
