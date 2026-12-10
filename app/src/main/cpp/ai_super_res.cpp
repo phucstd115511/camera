@@ -60,8 +60,7 @@ using Clock = std::chrono::steady_clock;
 
 double nowMs() {
     static const auto t0 = Clock::now();
-    return std::chrono::duration_cast<std::chrono::milliseconds>(
-        Clock::now() - t0).count();
+    return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
 }
 
 // Feathered weight ramp for tile blending. At distance d from the tile
@@ -377,9 +376,15 @@ public:
 
         int tilesProcessed = 0;
         const int stride = std::max(1, tile - overlap);
-        SR_LOGI("tiled SR input=%dx%d scale=%d tile=%d overlap=%d stride=%d "
-                "preInferenceDownscale=false tensorInput=BGR_uint8->RGB_float_0_1",
-                inputBgr.cols, inputBgr.rows, cfg.scale, tile, overlap, stride);
+        const int plannedTilesX = (inputBgr.cols + stride - 1) / stride;
+        const int plannedTilesY = (inputBgr.rows + stride - 1) / stride;
+        const long long plannedTiles =
+            static_cast<long long>(plannedTilesX) * plannedTilesY;
+        SR_LOGI("tiled SR input=%dx%d scale=%d tileSize=%d overlap=%d stride=%d "
+                "plannedTiles=%lld preInferenceDownscale=false "
+                "tensorInput=BGR_uint8->RGB_float_0_1",
+                inputBgr.cols, inputBgr.rows, cfg.scale, tile, overlap, stride,
+                plannedTiles);
         for (int y = 0; y < inputBgr.rows; y += stride) {
             for (int x = 0; x < inputBgr.cols; x += stride) {
                 const int x2 = std::min(x + tile, inputBgr.cols);
@@ -389,11 +394,21 @@ public:
                 if (tw <= 0 || th <= 0) continue;
 
                 cv::Mat tileIn = inputBgr(cv::Rect(x, y, tw, th));
+                const double tileStart = nowMs();
                 cv::Mat tileOut = runTile(tileIn, tilesProcessed == 0);
+                const double tileElapsedMs = nowMs() - tileStart;
                 if (tileOut.empty()) {
                     res.error = error_.empty() ? "tile inference failed" : error_;
+                    SR_LOGE("tile failed index=%d/%lld inputRect=%d,%d,%d,%d "
+                            "elapsedMs=%.3f reason=%s",
+                            tilesProcessed + 1, plannedTiles, x, y, tw, th,
+                            tileElapsedMs, res.error.c_str());
                     return res;
                 }
+                SR_LOGI("tile completed index=%d/%lld inputRect=%d,%d,%d,%d "
+                        "output=%dx%d inferenceMs=%.3f",
+                        tilesProcessed + 1, plannedTiles, x, y, tw, th,
+                        tileOut.cols, tileOut.rows, tileElapsedMs);
                 if (tileOut.type() != CV_8UC3 || tileOut.cols <= 0 || tileOut.rows <= 0) {
                     res.error = "NCNN tile output must be a non-empty CV_8UC3 BGR image";
                     return res;
@@ -583,9 +598,25 @@ private:
             return cv::Mat();
         }
 
+        // OpenCV tile ROIs can keep the full-image row stride. NCNN's
+        // from_pixels overload below assumes packed rows, so pack non-contiguous
+        // tiles before handing their address to NCNN instead of letting it walk
+        // across neighboring source pixels with the wrong stride.
+        cv::Mat packedTile;
+        const uint8_t* pixelData = tileIn.data;
+        if (!tileIn.isContinuous() ||
+            tileIn.step != static_cast<size_t>(w) * tileIn.elemSize()) {
+            packedTile = tileIn.clone();
+            if (packedTile.empty() || !packedTile.isContinuous()) {
+                error_ = "could not pack non-contiguous OpenCV tile rows";
+                return cv::Mat();
+            }
+            pixelData = packedTile.data;
+        }
+
         // BGR uint8 -> RGB float, 0..255, planar inside ncnn.
         ncnn::Mat in = ncnn::Mat::from_pixels(
-            tileIn.data, ncnn::Mat::PIXEL_BGR2RGB, w, h);
+            pixelData, ncnn::Mat::PIXEL_BGR2RGB, w, h);
         if (in.empty() || in.dims != 3 || in.w != w || in.h != h ||
             in.c != 3 || in.elempack != 1) {
             error_ = "NCNN input tensor must be planar RGB with shape WxHx3";
@@ -593,9 +624,27 @@ private:
         }
         in *= 1.0f / 255.0f;  // normalise from [0, 255] to [0, 1]
         if (logTensorContract) {
-            SR_LOGI("tensor input blob=%s source=BGR_uint8 shape=%dx%dx3 "
-                    "layout=planar_RGB normalization=divide_by_255 range=[0,1]",
-                    inputName_.c_str(), w, h);
+            double inputSum = 0.0;
+            float inputMinimum = std::numeric_limits<float>::infinity();
+            float inputMaximum = -std::numeric_limits<float>::infinity();
+            const size_t inputElementsPerChannel =
+                static_cast<size_t>(w) * static_cast<size_t>(h);
+            for (int channelIndex = 0; channelIndex < in.c; ++channelIndex) {
+                const float* channel = in.channel(channelIndex);
+                for (size_t i = 0; i < inputElementsPerChannel; ++i) {
+                    inputMinimum = std::min(inputMinimum, channel[i]);
+                    inputMaximum = std::max(inputMaximum, channel[i]);
+                    inputSum += channel[i];
+                }
+            }
+            const double inputMean = inputSum /
+                (static_cast<double>(inputElementsPerChannel) * in.c);
+            SR_LOGI("tensor input stats blob=%s source=BGR_uint8 "
+                    "shape=%dx%dx3 layout=planar_RGB "
+                    "normalization=divide_by_255 min=%.6f max=%.6f mean=%.6f "
+                    "packedRows=%d",
+                    inputName_.c_str(), w, h, inputMinimum, inputMaximum,
+                    inputMean, pixelData == tileIn.data ? 0 : 1);
         }
 
         ncnn::Extractor ex = net_.create_extractor();
@@ -631,6 +680,7 @@ private:
         float minimum = std::numeric_limits<float>::infinity();
         float maximum = -std::numeric_limits<float>::infinity();
         float peak = 0.0f;
+        double outputSum = 0.0;
         for (int q = 0; q < out.c; ++q) {
             const float* channel = out.channel(q);
             if (!channel) {
@@ -646,22 +696,47 @@ private:
                 minimum = std::min(minimum, value);
                 maximum = std::max(maximum, value);
                 peak = std::max(peak, std::fabs(value));
+                outputSum += value;
             }
         }
+        const double outputMean = outputSum /
+            (static_cast<double>(elementsPerChannel) * out.c);
         // The bundled Real-ESRGAN graph usually emits normalized [0,1]
         // floats; keep support for models producing direct [0,255] pixels.
         const bool scaleUnitOutputToByte = peak <= 2.0f;
         if (scaleUnitOutputToByte) out *= 255.0f;
+        std::uint64_t clampedBelowByte = 0;
+        std::uint64_t clampedAboveByte = 0;
+        for (int q = 0; q < out.c; ++q) {
+            float* channel = out.channel(q);
+            if (!channel) {
+                error_ = "NCNN output blob has a null channel buffer during clamp";
+                return cv::Mat();
+            }
+            for (size_t i = 0; i < elementsPerChannel; ++i) {
+                if (channel[i] < 0.0f) {
+                    channel[i] = 0.0f;
+                    ++clampedBelowByte;
+                } else if (channel[i] > 255.0f) {
+                    channel[i] = 255.0f;
+                    ++clampedAboveByte;
+                }
+            }
+        }
         if (logTensorContract) {
-            SR_LOGI("tensor output blob=%s shape=%dx%dx%d layout=planar_RGB "
-                    "finite=true sourceRange=[%.6f,%.6f] normalization=%s "
-                    "pixelConversion=RGB_to_BGR",
-                    outputName_.c_str(), out.w, out.h, out.c, minimum, maximum,
-                    scaleUnitOutputToByte ? "multiply_by_255" : "direct_0_255");
+            SR_LOGI("tensor output stats blob=%s shape=%dx%dx%d layout=planar_RGB "
+                    "finite=true rawMin=%.6f rawMax=%.6f rawMean=%.6f normalization=%s "
+                    "pixelConversion=RGB_to_BGR clampRange=0..255 clampedLow=%llu "
+                    "clampedHigh=%llu",
+                    outputName_.c_str(), out.w, out.h, out.c,
+                    minimum, maximum, outputMean,
+                    scaleUnitOutputToByte ? "multiply_by_255" : "direct_0_255",
+                    static_cast<unsigned long long>(clampedBelowByte),
+                    static_cast<unsigned long long>(clampedAboveByte));
         }
 
-        // to_pixels() clamps to 0..255 and handles planar->packed plus the
-        // RGB->BGR swap in one call.
+        // The tensor is explicitly clamped to byte range above; to_pixels()
+        // handles planar->packed plus RGB->BGR conversion in one call.
         cv::Mat result(out.h, out.w, CV_8UC3);
         out.to_pixels(result.data, ncnn::Mat::PIXEL_RGB2BGR);
         return result;

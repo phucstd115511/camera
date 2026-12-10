@@ -50,7 +50,36 @@ struct AlignMergeResult {
     int32_t jobId = -1;
     int32_t framesInput = 0;
     int32_t framesAligned = 0;
-    int32_t fallbackReason = 0;   // 0=merged, 1=single best, 2=empty
+    int32_t fallbackReason = 0;   // 0=merged, 1=single best, 2=empty/failure
+    double totalMs = 0.0;
+    std::string error;
+};
+
+struct ImageFileSuperResResult {
+    bool ok = false;
+    int32_t inputWidth = 0;
+    int32_t inputHeight = 0;
+    int32_t roiX = 0;
+    int32_t roiY = 0;
+    int32_t roiWidth = 0;
+    int32_t roiHeight = 0;
+    int32_t modelOutputWidth = 0;
+    int32_t modelOutputHeight = 0;
+    int32_t fileOutputWidth = 0;
+    int32_t fileOutputHeight = 0;
+    int32_t tilesProcessed = 0;
+    double totalMs = 0.0;
+    double tileMs = 0.0;
+    double encodeMs = 0.0;
+    std::string backend;
+    std::string error;
+};
+
+struct MergedImageFileResult {
+    bool ok = false;
+    int32_t width = 0;
+    int32_t height = 0;
+    std::int64_t bytes = 0;
     double totalMs = 0.0;
     std::string error;
 };
@@ -100,6 +129,16 @@ public:
                                          int32_t expectedWidth,
                                          int32_t expectedHeight) = 0;
 
+    // Export the stored merge result to a JPEG file without allocating an
+    // Android Bitmap. The result remains registered under jobId until the
+    // caller releases the job after this synchronous export completes.
+    virtual int32_t exportMergedImageFile(int32_t jobId,
+                                          const std::string& outputPath,
+                                          int32_t jpegQuality,
+                                          int32_t rotationDegrees,
+                                          bool mirrorHorizontally,
+                                          MergedImageFileResult& outResult) = 0;
+
     // Initialise the optional SR engine. Returns 0 on success, -1 otherwise.
     virtual int32_t initSuperRes(const std::string& modelDir,
                                  const std::string& paramName,
@@ -110,6 +149,16 @@ public:
     // image must already exist. Returns 0 on success, -1 on failure.
     virtual int32_t runSuperResolution(int32_t jobId,
                                        SuperResResult& outResult) = 0;
+
+    // Decode an ImageCapture file at native resolution, run x4 tiled SR on a
+    // centered ROI bounded by maxOutputPixels, composite that enhanced ROI
+    // back into the full-resolution original, and write a JPEG directly to a
+    // file. No full-resolution Android Bitmap or x4 full-frame canvas is made.
+    virtual int32_t runSuperResolutionFile(
+        const std::string& inputPath,
+        const std::string& outputPath,
+        std::uint64_t maxOutputPixels,
+        ImageFileSuperResResult& outResult) = 0;
 
     virtual void shutdownSuperRes() = 0;
     virtual void releaseJob(int32_t jobId) = 0;

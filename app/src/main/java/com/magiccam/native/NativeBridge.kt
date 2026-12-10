@@ -22,6 +22,7 @@ object NativeBridge {
     private const val SR_TAG = "MAGICCAM_SR"
     @Volatile private var loaded = false
     @Volatile private var nativePtr: Long = 0L
+    @Volatile private var burstSubmitError: String? = null
 
     // ---- lifecycle --------------------------------------------------------
     @Synchronized
@@ -34,6 +35,14 @@ object NativeBridge {
     }
 
     fun isLoaded(): Boolean = loaded && nativePtr != 0L
+
+    fun lastBurstSubmitError(): String? = burstSubmitError
+
+    private fun rejectBurstSubmit(reason: String): Int {
+        burstSubmitError = reason
+        Log.e(SR_TAG, "burst submission rejected: $reason")
+        return -1
+    }
 
     @Synchronized
     fun destroy() {
@@ -57,12 +66,21 @@ object NativeBridge {
         height: Int,
         frames: List<BurstFrame>
     ): Int {
-        if (!isLoaded() || width <= 0 || height <= 0 || frames.isEmpty()) return -1
+        burstSubmitError = null
+        if (!isLoaded()) return rejectBurstSubmit("native bridge is not loaded")
+        if (width <= 0 || height <= 0 || (width and 1) != 0 || (height and 1) != 0) {
+            return rejectBurstSubmit("YUV 4:2:0 dimensions must be positive and even")
+        }
+        if (frames.isEmpty() || frames.size > 16) {
+            return rejectBurstSubmit("burst frame count must be between 1 and 16")
+        }
         if (frames.any { frame ->
                 !frame.yBuffer.isDirect || !frame.uBuffer.isDirect || !frame.vBuffer.isDirect ||
                     frame.yBuffer.remaining() <= 0 || frame.uBuffer.remaining() <= 0 ||
                     frame.vBuffer.remaining() <= 0
-            }) return -1
+            }) {
+            return rejectBurstSubmit("burst planes must be non-empty direct buffers")
+        }
 
         val n = frames.size
         val yPtrs = LongArray(n)
@@ -94,9 +112,9 @@ object NativeBridge {
             timestampsNs[i] = frame.timestampNs
         }
         if (yPtrs.any { it == 0L } || uPtrs.any { it == 0L } || vPtrs.any { it == 0L }) {
-            return -1
+            return rejectBurstSubmit("could not obtain native addresses for burst planes")
         }
-        return nativeSubmitBurst(
+        val jobId = nativeSubmitBurst(
             nativePtr, width, height, n,
             yPtrs, uPtrs, vPtrs,
             yStrides, yPixelStrides,
@@ -104,17 +122,21 @@ object NativeBridge {
             vStrides, vPixelStrides,
             yLengths, uLengths, vLengths, timestampsNs
         )
+        if (jobId < 0) {
+            burstSubmitError = lastSuperResError() ?: "native pipeline rejected burst frames"
+            Log.e(SR_TAG, "burst submission failed: $burstSubmitError")
+        }
+        return jobId
     }
 
     // ---- Phase 2: align + merge -------------------------------------------
     /**
      * Runs ECC alignment + weighted-average merge on a stored job.
-     * Returns null on hard failure (no job / no frames). On partial success
-     * (single-best fallback) it still returns an array so the caller can
-     * degrade gracefully.
+     * Returns a structured result for success, partial fallback, and hard
+     * failure so callers can keep merge diagnostics separate from SR fallback.
      *
      * Array layout: [framesUsed(Int), fallback(Int), totalMs(Double), error(String?)]
-     *   fallback: 0 = merged, 1 = single best frame, 2 = empty
+     *   fallback: 0 = merged, 1 = single best frame, 2 = empty or failed
      */
     fun alignAndMerge(jobId: Int): AlignMergeResult? {
         if (!isLoaded()) return null
@@ -123,6 +145,9 @@ object NativeBridge {
         val fallback = (arr[1] as? Number)?.toInt() ?: 2
         val totalMs = (arr[2] as? Number)?.toDouble() ?: 0.0
         val error = arr[3] as? String
+        if (fallback == 2) {
+            Log.e(SR_TAG, "align/merge failed job=$jobId: ${error ?: "no native detail"}")
+        }
         return AlignMergeResult(
             framesUsed = framesUsed,
             fallback = fallback,
@@ -213,6 +238,82 @@ object NativeBridge {
     }
 
     /**
+     * Run native-resolution capture-file SR without creating a Java Bitmap.
+     * The native implementation limits x4 inference to a centered ROI and
+     * writes the composited full-resolution image directly to [outputPath].
+     */
+    fun runSuperResolutionFile(
+        inputPath: String,
+        outputPath: String,
+        maxOutputPixels: Long
+    ): ImageFileSuperResResult? {
+        if (!isLoaded()) {
+            Log.e(SR_TAG, "capture-file inference skipped: native pipeline is not loaded")
+            return null
+        }
+        val arr = nativeRunSuperResolutionFile(
+            nativePtr, inputPath, outputPath, maxOutputPixels
+        ) ?: run {
+            Log.e(
+                SR_TAG,
+                "capture-file inference returned no result: ${lastSuperResError() ?: "native error unavailable"}"
+            )
+            return null
+        }
+        return ImageFileSuperResResult(
+            ok = (arr[0] as? Boolean) ?: false,
+            inputWidth = (arr[1] as? Number)?.toInt() ?: 0,
+            inputHeight = (arr[2] as? Number)?.toInt() ?: 0,
+            roiX = (arr[3] as? Number)?.toInt() ?: 0,
+            roiY = (arr[4] as? Number)?.toInt() ?: 0,
+            roiWidth = (arr[5] as? Number)?.toInt() ?: 0,
+            roiHeight = (arr[6] as? Number)?.toInt() ?: 0,
+            modelOutputWidth = (arr[7] as? Number)?.toInt() ?: 0,
+            modelOutputHeight = (arr[8] as? Number)?.toInt() ?: 0,
+            fileOutputWidth = (arr[9] as? Number)?.toInt() ?: 0,
+            fileOutputHeight = (arr[10] as? Number)?.toInt() ?: 0,
+            tilesProcessed = (arr[11] as? Number)?.toInt() ?: 0,
+            totalMs = (arr[12] as? Number)?.toDouble() ?: 0.0,
+            tileMs = (arr[13] as? Number)?.toDouble() ?: 0.0,
+            encodeMs = (arr[14] as? Number)?.toDouble() ?: 0.0,
+            backend = arr[15] as? String ?: "none",
+            error = arr[16] as? String
+        )
+    }
+
+    /** Export a stored merge without allocating a Java Bitmap. */
+    fun exportMergedImageFile(
+        jobId: Int,
+        outputPath: String,
+        jpegQuality: Int,
+        rotationDegrees: Int,
+        mirrorHorizontally: Boolean
+    ): MergedImageFileResult? {
+        if (!isLoaded()) {
+            Log.e(SR_TAG, "merge export skipped for job=$jobId: native bridge is not loaded")
+            return null
+        }
+        val arr = nativeExportMergedImageFile(
+            nativePtr, jobId, outputPath, jpegQuality, rotationDegrees, mirrorHorizontally
+        ) ?: run {
+            Log.e(
+                SR_TAG,
+                "merge export returned no result for job=$jobId: " +
+                    (lastSuperResError() ?: "native error unavailable")
+            )
+            return null
+        }
+        return MergedImageFileResult(
+            ok = (arr[0] as? Boolean) ?: false,
+            width = (arr[1] as? Number)?.toInt() ?: 0,
+            height = (arr[2] as? Number)?.toInt() ?: 0,
+            bytes = (arr[3] as? Number)?.toLong() ?: 0L,
+            totalMs = (arr[4] as? Number)?.toDouble() ?: 0.0,
+            error = arr[5] as? String
+        )
+    }
+
+    /**
      * Retrieve the merged (or SR-enhanced) image of a job as an Android
      * Bitmap (ARGB_8888). Returns null on failure. The caller owns the
      * returned Bitmap and must recycle it.
@@ -266,6 +367,13 @@ object NativeBridge {
     ): Int
     private external fun nativeGetLastError(ptr: Long): String?
     private external fun nativeRunSuperResolution(ptr: Long, jobId: Int): Array<Any>?
+    private external fun nativeRunSuperResolutionFile(
+        ptr: Long, inputPath: String, outputPath: String, maxOutputPixels: Long
+    ): Array<Any>?
+    private external fun nativeExportMergedImageFile(
+        ptr: Long, jobId: Int, outputPath: String, jpegQuality: Int,
+        rotationDegrees: Int, mirrorHorizontally: Boolean
+    ): Array<Any>?
     private external fun nativeRetrieveMergedBitmap(ptr: Long, jobId: Int): Bitmap?
     private external fun nativeReleaseJob(ptr: Long, jobId: Int)
     private external fun nativeShutdownSuperRes(ptr: Long)
@@ -291,7 +399,7 @@ data class BurstFrame(
 /** Result of the Phase 2 align+merge step. */
 data class AlignMergeResult(
     val framesUsed: Int,
-    val fallback: Int,    // 0 = merged, 1 = single best, 2 = empty
+    val fallback: Int,    // 0 = merged, 1 = single best, 2 = empty/failure
     val totalMs: Double,
     val error: String?
 )
@@ -303,4 +411,33 @@ data class SuperResResult(
     val totalMs: Double,
     val tileMs: Double,
     val backend: String
+)
+
+data class MergedImageFileResult(
+    val ok: Boolean,
+    val width: Int,
+    val height: Int,
+    val bytes: Long,
+    val totalMs: Double,
+    val error: String?
+)
+
+data class ImageFileSuperResResult(
+    val ok: Boolean,
+    val inputWidth: Int,
+    val inputHeight: Int,
+    val roiX: Int,
+    val roiY: Int,
+    val roiWidth: Int,
+    val roiHeight: Int,
+    val modelOutputWidth: Int,
+    val modelOutputHeight: Int,
+    val fileOutputWidth: Int,
+    val fileOutputHeight: Int,
+    val tilesProcessed: Int,
+    val totalMs: Double,
+    val tileMs: Double,
+    val encodeMs: Double,
+    val backend: String,
+    val error: String?
 )
