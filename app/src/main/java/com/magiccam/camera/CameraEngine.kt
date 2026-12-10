@@ -695,6 +695,7 @@ open class CameraEngine(appContext: Context?) {
                 }
                 mediaUri = photoResult.getOrNull()
                 val batch = frameDeferred?.await()
+                val batchFrameCount = batch?.frames?.size ?: 1
 
                 val burstOutcome = batch?.let { processBurst(it) }
                 val processed = burstOutcome?.capture
@@ -707,8 +708,11 @@ open class CameraEngine(appContext: Context?) {
                     else -> processed?.srFallbackReason.orEmpty()
                 }
                 val fallbackPath = mediaUri?.let { uri -> copyMediaStorePhotoToCache(uri) }
-                var sourcePath = processed?.sourcePath?.takeIf(String::isNotBlank)
-                    ?: fallbackPath
+                // Keep the full-resolution CameraX still as the ordinary
+                // result. Burst analysis frames are a separate SR source and
+                // must not overwrite the saved photo on AI failure.
+                var sourcePath = fallbackPath?.takeIf(String::isNotBlank)
+                    ?: processed?.sourcePath?.takeIf(String::isNotBlank)
 
                 if (sourcePath.isNullOrBlank() && processed != null) {
                     sourcePath = processed.sourcePath
@@ -720,9 +724,7 @@ open class CameraEngine(appContext: Context?) {
                     )
                 }
 
-                if (mediaUri != null && processed?.sourcePath?.isNotBlank() == true) {
-                    replaceMediaStorePhoto(mediaUri!!, processed.sourcePath)
-                } else if (mediaUri == null) {
+                if (mediaUri == null) {
                     mediaUri = insertPhotoIntoMediaStore(sourcePath!!)
                 }
 
@@ -738,7 +740,7 @@ open class CameraEngine(appContext: Context?) {
                     srFallbackReason = fallbackReason
                 ) ?: CaptureResult(
                     sourcePath = sourcePath!!,
-                    framesUsed = batch?.frames?.size ?: 1,
+                    framesUsed = batchFrameCount,
                     cameraId = _ui.value.selectedCameraId,
                     zoomRatio = _ui.value.zoomRatio,
                     focusDistance = _ui.value.focusDistance,
@@ -765,11 +767,25 @@ open class CameraEngine(appContext: Context?) {
                 }
                 onResult(captureResult)
                 callbackSent = true
+            } catch (error: CancellationException) {
+                throw error
             } catch (error: Exception) {
                 Log.e(TAG, "Photo/burst capture failed", error)
                 _ui.update {
                     it.copy(processingState = ProcessingState.Error, processingProgress = 0,
                         lastError = error.message ?: "Photo capture failed")
+                }
+                onResult(emptyCaptureResult())
+                callbackSent = true
+            } catch (error: Throwable) {
+                Log.e(
+                    SR_TAG,
+                    "Photo/burst capture failed with ${error.javaClass.simpleName}: ${error.message ?: "no detail"}",
+                    error
+                )
+                _ui.update {
+                    it.copy(processingState = ProcessingState.Error, processingProgress = 0,
+                        lastError = "Photo capture failed: ${error.message ?: error.javaClass.simpleName}")
                 }
                 onResult(emptyCaptureResult())
                 callbackSent = true
@@ -841,43 +857,46 @@ open class CameraEngine(appContext: Context?) {
 
     private suspend fun copyMediaStorePhotoToCache(uri: Uri): String? = withContext(Dispatchers.IO) {
         val ctx = context ?: return@withContext null
+        var file: File? = null
         try {
             val input = ctx.contentResolver.openInputStream(uri)
                 ?: throw IllegalStateException("Could not read captured photo")
-            val file = File(ctx.cacheDir, "magiccam_capture_${System.currentTimeMillis()}.jpg")
-            input.use { source -> FileOutputStream(file).use { output -> source.copyTo(output) } }
-            file.absolutePath
-        } catch (error: Exception) {
-            Log.e(TAG, "Could not stage captured photo for review", error)
+            val stagedFile = File(ctx.cacheDir, "magiccam_capture_${System.currentTimeMillis()}.jpg")
+            file = stagedFile
+            input.use { source -> FileOutputStream(stagedFile).use { output -> source.copyTo(output) } }
+            val dimensions = imageFileDimensions(stagedFile.absolutePath)
+            Log.i(
+                SR_TAG,
+                "capture input source=ImageCapture path=${stagedFile.name} dimensions=${dimensions?.first}x${dimensions?.second} " +
+                    "bytes=${stagedFile.length()}"
+            )
+            stagedFile.absolutePath
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Throwable) {
+            file?.let { runCatching { it.delete() } }
+            Log.e(
+                SR_TAG,
+                "Could not stage captured photo: ${error.message ?: error.javaClass.simpleName}",
+                error
+            )
             null
         }
     }
 
-    private suspend fun replaceMediaStorePhoto(uri: Uri, path: String) = withContext(Dispatchers.IO) {
-        val ctx = context ?: return@withContext
-        runCatching {
-            val output = ctx.contentResolver.openOutputStream(uri, "wt")
-                ?: throw IllegalStateException("Could not update MediaStore photo")
-            output.use { stream -> File(path).inputStream().use { it.copyTo(stream) } }
-            if (Build.VERSION.SDK_INT >= 29) {
-                ctx.contentResolver.update(
-                    uri,
-                    ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },
-                    null,
-                    null
-                )
+    private fun imageFileDimensions(path: String): Pair<Int, Int>? {
+        return try {
+            val options = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            android.graphics.BitmapFactory.decodeFile(path, options)
+            if (options.outWidth > 0 && options.outHeight > 0) {
+                options.outWidth to options.outHeight
+            } else {
+                null
             }
-            runCatching {
-                ctx.contentResolver.update(
-                    uri,
-                    ContentValues().apply {
-                        put(MediaStore.Images.Media.ORIENTATION, exifRotationDegrees(path))
-                    },
-                    null,
-                    null
-                )
-            }.onFailure { error -> Log.w(TAG, "Could not update MediaStore image orientation", error) }
-        }.onFailure { error -> Log.w(TAG, "Could not replace MediaStore image with merged result", error) }
+        } catch (error: Throwable) {
+            Log.w(SR_TAG, "Could not inspect image dimensions path=$path", error)
+            null
+        }
     }
 
     private suspend fun insertPhotoIntoMediaStore(path: String): Uri? = withContext(Dispatchers.IO) {
@@ -915,8 +934,14 @@ open class CameraEngine(appContext: Context?) {
                 )
             }.onFailure { error -> Log.w(TAG, "Could not update MediaStore image orientation", error) }
             uri
-        } catch (error: Exception) {
-            Log.e(TAG, "Could not save fallback photo to MediaStore", error)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Throwable) {
+            Log.e(
+                SR_TAG,
+                "Could not save fallback photo to MediaStore: ${error.message ?: error.javaClass.simpleName}",
+                error
+            )
             uri?.let { runCatching { ctx.contentResolver.delete(it, null, null) } }
             null
         }
@@ -1047,7 +1072,7 @@ open class CameraEngine(appContext: Context?) {
     )
 
     private data class BurstBatch(
-        val frames: List<BurstFrame>,
+        val frames: MutableList<BurstFrame>,
         val width: Int,
         val height: Int,
         val rotationDegrees: Int,
@@ -1088,17 +1113,32 @@ open class CameraEngine(appContext: Context?) {
                 if (collector.frames.size == collector.expectedFrames) {
                     collector.completed.complete(
                         BurstBatch(
-                            frames = collector.frames.toList(),
+                            frames = collector.frames.toMutableList(),
                             width = collector.width,
                             height = collector.height,
                             rotationDegrees = collector.rotationDegrees,
                             mirrorHorizontally = collector.mirrorHorizontally
                         )
                     )
+                    // The batch owns its list now; do not keep another set of
+                    // direct YUV buffers alive in the collector during SR.
+                    collector.frames.clear()
                 }
             }
-        } catch (error: Exception) {
-            Log.e(TAG, "Could not copy CameraX analysis frame", error)
+        } catch (error: Throwable) {
+            val collector = activeBurst
+            if (collector != null) {
+                synchronized(collector) {
+                    collector.frames.clear()
+                    if (activeBurst === collector) activeBurst = null
+                }
+            }
+            Log.e(
+                SR_TAG,
+                "Could not copy CameraX ImageAnalysis frame; retaining the CameraX still: " +
+                    (error.message ?: error.javaClass.simpleName),
+                error
+            )
         } finally {
             proxy.close()
         }
@@ -1132,71 +1172,139 @@ open class CameraEngine(appContext: Context?) {
         return direct
     }
 
-    /** Rotates/mirrors merged pixels and writes normal EXIF orientation for MediaStore. */
+    /**
+     * Exports either the merged or SR bitmap. Normal quarter-turn orientation
+     * is stored in EXIF instead of rotating a full-resolution bitmap in Java;
+     * only non-standard rotations require a pixel transform.
+     */
     private suspend fun exportMergedBitmap(
         jobId: Int,
         tag: String,
         rotationDegrees: Int,
         mirrorHorizontally: Boolean
-    ): String? {
-        val ctx = context ?: return null
+    ): BitmapExportResult {
+        val ctx = context ?: return BitmapExportResult(error = "application context is unavailable")
         return withContext(Dispatchers.IO) {
-            val bitmap = NativeBridge.retrieveMergedBitmap(jobId) ?: return@withContext null
-            var outputBitmap = bitmap
+            var bitmap: android.graphics.Bitmap? = null
+            var outputBitmap: android.graphics.Bitmap? = null
+            var file: File? = null
             try {
-                val normalizedRotation = ((rotationDegrees % 360) + 360) % 360
-                if (normalizedRotation != 0) {
-                    val rotated = android.graphics.Bitmap.createBitmap(
-                        outputBitmap,
-                        0,
-                        0,
-                        outputBitmap.width,
-                        outputBitmap.height,
-                        android.graphics.Matrix().apply { postRotate(normalizedRotation.toFloat()) },
-                        true
+                val sourceBitmap = NativeBridge.retrieveMergedBitmap(jobId)
+                    ?: return@withContext BitmapExportResult(
+                        error = NativeBridge.lastSuperResError() ?: "native bitmap retrieval returned no image"
                     )
-                    if (rotated !== outputBitmap) outputBitmap.recycle()
-                    outputBitmap = rotated
-                }
-                if (mirrorHorizontally) {
-                    val mirrored = android.graphics.Bitmap.createBitmap(
-                        outputBitmap,
-                        0,
-                        0,
-                        outputBitmap.width,
-                        outputBitmap.height,
-                        android.graphics.Matrix().apply {
-                            setScale(-1f, 1f, outputBitmap.width / 2f, outputBitmap.height / 2f)
-                        },
-                        true
-                    )
-                    if (mirrored !== outputBitmap) outputBitmap.recycle()
-                    outputBitmap = mirrored
-                }
-                val file = File(ctx.cacheDir, "magiccam_${tag}_${jobId}.jpg")
-                FileOutputStream(file).use { output ->
-                    check(outputBitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 92, output)) {
-                        "Could not encode merged photo"
+                bitmap = sourceBitmap
+                outputBitmap = sourceBitmap
+                val rawWidth = sourceBitmap.width
+                val rawHeight = sourceBitmap.height
+                val orientation = exifOrientationForTransform(
+                    rotationDegrees,
+                    mirrorHorizontally
+                ) ?: run {
+                    val normalizedRotation = ((rotationDegrees % 360) + 360) % 360
+                    val transform = android.graphics.Matrix().apply {
+                        postRotate(normalizedRotation.toFloat())
+                        if (mirrorHorizontally) postScale(-1f, 1f)
                     }
+                    val transformed = android.graphics.Bitmap.createBitmap(
+                        sourceBitmap,
+                        0,
+                        0,
+                        sourceBitmap.width,
+                        sourceBitmap.height,
+                        transform,
+                        true
+                    )
+                    if (transformed !== sourceBitmap) {
+                        sourceBitmap.recycle()
+                        outputBitmap = transformed
+                    }
+                    // The unusual rotation has been applied to pixels.
+                    android.media.ExifInterface.ORIENTATION_NORMAL
                 }
-                android.media.ExifInterface(file.absolutePath).apply {
+
+                val outFile = File(ctx.cacheDir, "magiccam_${tag}_${jobId}.jpg")
+                file = outFile
+                FileOutputStream(outFile).use { output ->
+                    check(outputBitmap!!.compress(
+                        android.graphics.Bitmap.CompressFormat.JPEG,
+                        92,
+                        output
+                    )) { "Could not encode merged photo" }
+                }
+                android.media.ExifInterface(outFile.absolutePath).apply {
                     setAttribute(
                         android.media.ExifInterface.TAG_ORIENTATION,
-                        android.media.ExifInterface.ORIENTATION_NORMAL.toString()
+                        orientation.toString()
                     )
                     saveAttributes()
                 }
-                file.absolutePath
-            } catch (error: Exception) {
-                Log.e(SR_TAG, "Could not export $tag bitmap job=$jobId: ${error.message}", error)
-                null
-            } catch (error: OutOfMemoryError) {
-                Log.e(SR_TAG, "Out of memory exporting $tag bitmap job=$jobId; retaining the prior photo", error)
-                null
+                val swapsAxes = orientation in setOf(
+                    android.media.ExifInterface.ORIENTATION_TRANSPOSE,
+                    android.media.ExifInterface.ORIENTATION_ROTATE_90,
+                    android.media.ExifInterface.ORIENTATION_TRANSVERSE,
+                    android.media.ExifInterface.ORIENTATION_ROTATE_270
+                )
+                val pixelWidth = outputBitmap!!.width
+                val pixelHeight = outputBitmap!!.height
+                val displayWidth = if (swapsAxes) pixelHeight else pixelWidth
+                val displayHeight = if (swapsAxes) pixelWidth else pixelHeight
+                Log.i(
+                    SR_TAG,
+                    "export stage=$tag job=$jobId nativeRaw=${rawWidth}x${rawHeight} " +
+                        "jpegPixels=${pixelWidth}x${pixelHeight} display=${displayWidth}x${displayHeight} " +
+                        "exifOrientation=$orientation " +
+                        "rotationDegrees=$rotationDegrees mirrored=$mirrorHorizontally " +
+                        "jpegQuality=92 bytes=${outFile.length()} path=${outFile.absolutePath}"
+                )
+                BitmapExportResult(path = outFile.absolutePath)
+            } catch (error: Throwable) {
+                val reason = error.message?.takeIf(String::isNotBlank)
+                    ?: error.javaClass.simpleName
+                Log.e(
+                    SR_TAG,
+                    "Could not export $tag bitmap job=$jobId reason=$reason; " +
+                        "the ordinary photo remains available",
+                    error
+                )
+                file?.let { runCatching { it.delete() } }
+                BitmapExportResult(error = reason)
             } finally {
-                if (outputBitmap !== bitmap && !outputBitmap.isRecycled) outputBitmap.recycle()
-                if (!bitmap.isRecycled) bitmap.recycle()
+                if (outputBitmap != null && outputBitmap !== bitmap &&
+                    !outputBitmap.isRecycled
+                ) outputBitmap.recycle()
+                bitmap?.let { if (!it.isRecycled) it.recycle() }
             }
+        }
+    }
+
+    private fun exifOrientationForTransform(
+        rotationDegrees: Int,
+        mirrorHorizontally: Boolean
+    ): Int? {
+        val rotation = ((rotationDegrees % 360) + 360) % 360
+        return when (rotation) {
+            0 -> if (mirrorHorizontally) {
+                android.media.ExifInterface.ORIENTATION_FLIP_HORIZONTAL
+            } else {
+                android.media.ExifInterface.ORIENTATION_NORMAL
+            }
+            90 -> if (mirrorHorizontally) {
+                android.media.ExifInterface.ORIENTATION_TRANSPOSE
+            } else {
+                android.media.ExifInterface.ORIENTATION_ROTATE_90
+            }
+            180 -> if (mirrorHorizontally) {
+                android.media.ExifInterface.ORIENTATION_FLIP_VERTICAL
+            } else {
+                android.media.ExifInterface.ORIENTATION_ROTATE_180
+            }
+            270 -> if (mirrorHorizontally) {
+                android.media.ExifInterface.ORIENTATION_TRANSVERSE
+            } else {
+                android.media.ExifInterface.ORIENTATION_ROTATE_270
+            }
+            else -> null
         }
     }
 
@@ -1206,6 +1314,11 @@ open class CameraEngine(appContext: Context?) {
         val result: SuperResResult?,
         val fallbackReason: String?,
         val elapsedMs: Long
+    )
+
+    private data class BitmapExportResult(
+        val path: String? = null,
+        val error: String? = null
     )
 
     private data class BurstProcessOutcome(
@@ -1316,6 +1429,8 @@ open class CameraEngine(appContext: Context?) {
                         reason
                     }
                 }
+            } catch (error: CancellationException) {
+                throw error
             } catch (error: UnsatisfiedLinkError) {
                 srInitialized = false
                 val reason = "Native SR entry point unavailable: ${error.message ?: "link error"}"
@@ -1325,6 +1440,12 @@ open class CameraEngine(appContext: Context?) {
                 srInitialized = false
                 val reason = "Model asset copy/verification or NCNN initialization failed: " +
                     (error.message ?: error.javaClass.simpleName)
+                Log.e(SR_TAG, "ensureSuperResInitialized: ok=false reason=$reason", error)
+                reason
+            } catch (error: Throwable) {
+                srInitialized = false
+                val reason = "Model initialization failed with ${error.javaClass.simpleName}: " +
+                    (error.message ?: "no detail")
                 Log.e(SR_TAG, "ensureSuperResInitialized: ok=false reason=$reason", error)
                 reason
             }
@@ -1487,6 +1608,12 @@ open class CameraEngine(appContext: Context?) {
             srInitialized = false
             Log.e(SR_TAG, "runSuperResolution: failed job=$jobId elapsedMs=$elapsed reason=$reason", error)
             return SuperResAttempt(null, reason, elapsed)
+        } catch (error: Throwable) {
+            val elapsed = (System.nanoTime() - startNs) / 1_000_000L
+            val reason = "NCNN inference failed with ${error.javaClass.simpleName}: ${error.message ?: "no detail"}"
+            srInitialized = false
+            Log.e(SR_TAG, "runSuperResolution: failed job=$jobId elapsedMs=$elapsed reason=$reason", error)
+            return SuperResAttempt(null, reason, elapsed)
         }
         val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
         if (result == null || !result.ok) {
@@ -1522,12 +1649,26 @@ open class CameraEngine(appContext: Context?) {
             return fallback("Native library/pipeline is not loaded; cannot align or run NCNN")
         }
         _ui.update { it.copy(processingState = ProcessingState.AligningAndMerging) }
+        val submittedFrameCount = batch.frames.size
+        Log.i(
+            SR_TAG,
+            "pipeline input source=ImageAnalysis YUV=${batch.width}x${batch.height} " +
+                "frames=$submittedFrameCount preInferenceDownscale=false"
+        )
         val jobId = try {
             NativeBridge.submitBurst(batch.width, batch.height, batch.frames)
+        } catch (error: CancellationException) {
+            throw error
         } catch (error: UnsatisfiedLinkError) {
             return fallback("Native burst entry point unavailable: ${error.message ?: "link error"}")
         } catch (error: Exception) {
             return fallback("Burst submission threw ${error.javaClass.simpleName}: ${error.message ?: "no detail"}")
+        } catch (error: Throwable) {
+            return fallback("Burst submission failed with ${error.javaClass.simpleName}: ${error.message ?: "no detail"}")
+        } finally {
+            // submitBurst copies every required plane synchronously; the
+            // analysis buffers are no longer needed after the JNI call.
+            batch.frames.clear()
         }
         if (jobId < 0) {
             val reason = NativeBridge.lastSuperResError() ?: "Native bridge rejected burst frames"
@@ -1539,12 +1680,16 @@ open class CameraEngine(appContext: Context?) {
             if (merge.fallback == 2) {
                 return fallback("Burst merge produced no image: ${merge.error ?: "no native detail"}")
             }
-            val mergedPath = exportMergedBitmap(
+            val mergedExport = exportMergedBitmap(
                 jobId,
                 "merged",
                 batch.rotationDegrees,
                 batch.mirrorHorizontally
-            ) ?: return fallback("Could not export the burst-merged image; camera still will be retained")
+            )
+            val mergedPath = mergedExport.path ?: return fallback(
+                "Could not export the burst-merged image: " +
+                    (mergedExport.error ?: "no export detail") + "; camera still will be retained"
+            )
             val mergedFile = File(mergedPath)
             Log.i(
                 SR_TAG,
@@ -1573,14 +1718,16 @@ open class CameraEngine(appContext: Context?) {
                     } else {
                         srBackend = sr.backend
                         srTiles = sr.tilesProcessed
-                        enhancedPath = exportMergedBitmap(
+                        val enhancedExport = exportMergedBitmap(
                             jobId,
                             "enhanced",
                             batch.rotationDegrees,
                             batch.mirrorHorizontally
-                        ).orEmpty()
+                        )
+                        enhancedPath = enhancedExport.path.orEmpty()
                         if (enhancedPath.isBlank()) {
-                            srFallbackReason = "NCNN produced output but the enhanced image could not be exported"
+                            srFallbackReason = "NCNN produced output but enhanced export failed: " +
+                                (enhancedExport.error ?: "no export detail")
                         } else {
                             val enhancedFile = File(enhancedPath)
                             Log.i(
@@ -1628,6 +1775,11 @@ open class CameraEngine(appContext: Context?) {
             return BurstProcessOutcome(null, reason)
         } catch (error: Exception) {
             val reason = "Burst processing failed: ${error.message ?: error.javaClass.simpleName}"
+            Log.e(SR_TAG, "fallback job=$jobId reason=$reason", error)
+            return BurstProcessOutcome(null, reason)
+        } catch (error: Throwable) {
+            val reason = "Burst processing failed with ${error.javaClass.simpleName}: " +
+                (error.message ?: "no detail")
             Log.e(SR_TAG, "fallback job=$jobId reason=$reason", error)
             return BurstProcessOutcome(null, reason)
         } finally {

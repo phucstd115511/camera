@@ -263,7 +263,10 @@ public:
         outResult.fallbackReason = merge.fallbackReason;
         outResult.totalMs = conversionMs + merge.timings.totalMs;
         outResult.error = merge.error;
-        job->merged = merge.merged;
+        const size_t mergedFrames = job->frames.size();
+        job->frames.clear();
+        ZF_LOG("alignAndMerge: jobId=%d released %zu copied YUV frames after merge",
+               jobId, mergedFrames);
         {
             std::lock_guard<std::mutex> lock(mutex_);
             jobs_[jobId] = std::move(job);
@@ -271,12 +274,44 @@ public:
         return 0;
     }
 
-    int32_t retrieveMergedBitmap(int32_t jobId,
-                                 std::vector<uint8_t>& outPixels,
-                                 int32_t& outWidth,
-                                 int32_t& outHeight) override {
-        // Non-destructive: runSuperResolution() may still need the merged
-        // image. The caller frees the job with releaseJob() after export.
+    int32_t getMergedBitmapDimensions(int32_t jobId,
+                                      int32_t& outWidth,
+                                      int32_t& outHeight) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto it = jobs_.find(jobId);
+        if (it == jobs_.end() || it->second->merged.empty()) {
+            setError("no merged bitmap for job " + std::to_string(jobId));
+            return -1;
+        }
+        const cv::Mat& merged = it->second->merged;
+        if (merged.type() != CV_8UC3 || merged.cols <= 0 || merged.rows <= 0) {
+            setError("merged bitmap has invalid dimensions or pixel format");
+            return -1;
+        }
+        outWidth = merged.cols;
+        outHeight = merged.rows;
+        return 0;
+    }
+
+    int32_t copyMergedBitmapRgba(int32_t jobId,
+                                 uint8_t* destination,
+                                 size_t destinationCapacity,
+                                 size_t destinationStride,
+                                 int32_t expectedWidth,
+                                 int32_t expectedHeight) override {
+        const size_t maxSize = std::numeric_limits<size_t>::max();
+        if (!destination || expectedWidth <= 0 || expectedHeight <= 0 ||
+            static_cast<size_t>(expectedWidth) > maxSize / 4) {
+            setError("invalid destination for merged bitmap export");
+            return -1;
+        }
+        const size_t rowBytes = static_cast<size_t>(expectedWidth) * 4;
+        if (destinationStride < rowBytes || destinationStride == 0 ||
+            static_cast<size_t>(expectedHeight) > destinationCapacity / destinationStride) {
+            setError("merged bitmap destination stride/capacity is too small");
+            return -1;
+        }
+
         cv::Mat merged;
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -287,20 +322,35 @@ public:
             }
             merged = it->second->merged;
         }
+        if (merged.type() != CV_8UC3 || merged.cols != expectedWidth ||
+            merged.rows != expectedHeight) {
+            setError("merged bitmap dimensions changed during export");
+            return -1;
+        }
 
         try {
-            cv::Mat rgba;
-            cv::cvtColor(merged, rgba, cv::COLOR_BGR2RGBA);
-            if (!rgba.isContinuous()) rgba = rgba.clone();
-            outWidth = rgba.cols;
-            outHeight = rgba.rows;
-            outPixels.assign(rgba.data, rgba.data + rgba.total() * rgba.elemSize());
+            for (int32_t y = 0; y < expectedHeight; ++y) {
+                const cv::Vec3b* sourceRow = merged.ptr<cv::Vec3b>(y);
+                uint8_t* destinationRow = destination +
+                    static_cast<size_t>(y) * destinationStride;
+                for (int32_t x = 0; x < expectedWidth; ++x) {
+                    const cv::Vec3b& bgr = sourceRow[x];
+                    const size_t offset = static_cast<size_t>(x) * 4;
+                    destinationRow[offset] = bgr[2];
+                    destinationRow[offset + 1] = bgr[1];
+                    destinationRow[offset + 2] = bgr[0];
+                    destinationRow[offset + 3] = 255;
+                }
+            }
             return 0;
         } catch (const cv::Exception& error) {
-            setError(std::string("bitmap export failed: ") + error.what());
+            setError(std::string("bitmap pixel copy failed: ") + error.what());
             return -1;
         } catch (const std::bad_alloc&) {
-            setError("out of memory while exporting bitmap");
+            setError("out of memory while copying bitmap pixels");
+            return -1;
+        } catch (const std::exception& error) {
+            setError(std::string("bitmap pixel copy exception: ") + error.what());
             return -1;
         }
     }
