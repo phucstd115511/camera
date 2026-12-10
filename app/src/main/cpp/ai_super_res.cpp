@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <memory>
 #include <mutex>
@@ -198,7 +199,36 @@ public:
             return -1;
         }
 
+        if (cfg.scale <= 0 || cfg.scale > 8) {
+            error_ = "invalid super-resolution scale for 64x64 self-test: " +
+                     std::to_string(cfg.scale);
+            return -1;
+        }
         cfg_ = cfg;
+        const int expectedDimension = 64 * cfg.scale;
+        cv::Mat selfTestOutput;
+        try {
+            const cv::Mat selfTestInput = cv::Mat::zeros(64, 64, CV_8UC3);
+            selfTestOutput = runTile(selfTestInput);
+        } catch (const std::exception& exception) {
+            error_ = "64x64 NCNN self-test threw: " + std::string(exception.what());
+            return -1;
+        }
+        if (selfTestOutput.empty() ||
+            selfTestOutput.cols != expectedDimension ||
+            selfTestOutput.rows != expectedDimension ||
+            selfTestOutput.type() != CV_8UC3) {
+            const std::string inferenceError = error_;
+            error_ = "64x64 NCNN self-test failed: expected=" +
+                     std::to_string(expectedDimension) + "x" +
+                     std::to_string(expectedDimension) + " CV_8UC3 actual=" +
+                     std::to_string(selfTestOutput.cols) + "x" +
+                     std::to_string(selfTestOutput.rows) +
+                     (inferenceError.empty() ? std::string() :
+                      " reason=" + inferenceError);
+            return -1;
+        }
+        error_.clear();
         initialized_ = true;
         backend_ = cfg.useGpu ? "ncnn-vulkan" : "ncnn-cpu";
         return 0;

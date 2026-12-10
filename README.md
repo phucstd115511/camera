@@ -83,17 +83,23 @@ app/
   Configure an NCNN Android SDK with matching `arm64-v8a`, `armeabi-v7a`, and
   `x86_64` packages to enable the real backend.
 - The real `realesr-general-x4v3.param` / `.bin` pair is bundled under
-  `app/src/main/assets/magiccam_sr/`, copied to the app cache and SHA-256
-  checked before JNI initialization; size values are diagnostic hints only.
-  The `.param` magic is checked as `7767517`, then NCNN `load_param` and
-  `load_model` return codes are reported separately. No model download is needed.
+  `app/src/main/assets/magiccam_sr/` and copied afresh to `cacheDir/magiccam_sr/`
+  before JNI initialization. Reference size and SHA-256 values are warning-only
+  diagnostics; they do not gate AI. Runtime acceptance requires `.param` magic
+  `7767517`, nonempty weights, successful NCNN `load_param` and `load_model`,
+  and a 64×64 inference self-test whose output is `64 * scale` pixels square.
+  Cache-copy corruption is deleted and recopied. No model download is needed.
   Model contract: NCNN input `data`, output `output`, scale 4, tile 256,
   overlap 32, and a 36,000,000 output-pixel safety cap. Vulkan is attempted
   first; NCNN initialization or inference falls back to CPU where possible.
-- Model source: `TheSuperHackers/GeneralsTools`, commit
+- Model source snapshot: `TheSuperHackers/GeneralsTools`, commit
   `b802b9a09062c5c3ba8f79cd16f33142663ed904`, under
-  `Tools/realesrgan-ncnn-vulkan/realesrgan-ncnn-vulkan-v0.2.0-windows/models/`.
-  Retain both bundled notices: the pinned NCNN release bundle's MIT license
+  `Tools/realesrgan-ncnn-vulkan/realesrgan-ncnn-vulkan-v0.2.0-windows/models/`;
+  the corresponding official v0.2.0 Windows release archive is
+  `https://github.com/xinntao/Real-ESRGAN-ncnn-vulkan/releases/download/v0.2.0/realesrgan-ncnn-vulkan-v0.2.0-windows.zip`.
+  The bundled `.bin` exactly matches that pinned snapshot's Git blob; the
+  normalized `.param` graph matches after trailing horizontal whitespace is
+  removed. Retain both bundled notices: the pinned NCNN release bundle's MIT license
   (Xintao Wang and nihui) and the official Real-ESRGAN BSD 3-Clause notice.
   Neither restricts commercial use; comply with each license's redistribution,
   attribution, disclaimer and non-endorsement conditions.

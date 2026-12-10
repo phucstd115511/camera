@@ -15,9 +15,12 @@ and the `.bin` weights are unchanged. The `.param` is LF-terminated and starts
 with NCNN magic `7767517`. Its 74 LF terminators mean a CRLF checkout would
 add exactly 74 bytes (6,413 total), without changing graph tokens. Root
 `.gitattributes` marks both model extensions as binary, preventing that
-checkout-time conversion. Runtime verification uses SHA-256 as the authority;
-recorded file sizes are diagnostics only.
-The Kotlin camera engine copies this pair to cacheDir/magiccam_sr/ and passes
+checkout-time conversion. Reference size and SHA-256 values are diagnostics
+only and never gate AI. Runtime acceptance requires magic `7767517`, nonempty
+`.bin` weights, NCNN `load_param` and `load_model` success, and a 64x64 self-test
+whose output is exactly `64 * scale` in both dimensions. A cache copy that does
+not match the just-copied APK asset is deleted and recopied.
+The Kotlin camera engine copies this pair afresh to cacheDir/magiccam_sr/ and passes
 the matching filenames to NativeBridge. Configuration: scale 4,
 input tile 256, overlap 32, 4 CPU threads, Vulkan requested, CLAHE clip 2.0
 (grid 8), sharpen 0.35. Inference validates that the model actually emits 4x.
@@ -27,6 +30,8 @@ Source snapshot for the NCNN-exported files:
   Tools/realesrgan-ncnn-vulkan/realesrgan-ncnn-vulkan-v0.2.0-windows/models/
   commit b802b9a09062c5c3ba8f79cd16f33142663ed904
   https://github.com/TheSuperHackers/GeneralsTools/tree/b802b9a09062c5c3ba8f79cd16f33142663ed904/Tools/realesrgan-ncnn-vulkan/realesrgan-ncnn-vulkan-v0.2.0-windows/models
+  Official v0.2.0 Windows release archive:
+  https://github.com/xinntao/Real-ESRGAN-ncnn-vulkan/releases/download/v0.2.0/realesrgan-ncnn-vulkan-v0.2.0-windows.zip
 
 The upstream Real-ESRGAN project is https://github.com/xinntao/Real-ESRGAN.
 Keep both license notices in this directory when redistributing:

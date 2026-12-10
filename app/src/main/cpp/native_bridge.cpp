@@ -350,10 +350,12 @@ jint Java_com_magiccam_native_NativeBridge_nativeInitSuperRes(
     if (rc == 0) {
         __android_log_print(ANDROID_LOG_INFO, "MAGICCAM_SR",
                             "init succeeded: model=%s param=%s bin=%s input=%s output=%s "
-                            "scale=%d tile=%d overlap=%d maxOutputPixels=%lld backend=%s",
+                            "scale=%d tile=%d overlap=%d maxOutputPixels=%lld backend=%s "
+                            "selfTest=64x64->%dx%d passed",
                             md, pn, bn, in, out, cfg.scale, cfg.tileSize, cfg.overlap,
                             static_cast<long long>(cfg.maxOutputPixels),
-                            cfg.useGpu ? "vulkan-requested" : "cpu");
+                            cfg.useGpu ? "vulkan-requested" : "cpu",
+                            64 * cfg.scale, 64 * cfg.scale);
     } else {
         const std::string reason = p->lastError();
         __android_log_print(ANDROID_LOG_ERROR, "MAGICCAM_SR",
