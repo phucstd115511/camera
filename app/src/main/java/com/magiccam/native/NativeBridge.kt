@@ -274,14 +274,18 @@ object NativeBridge {
     fun runSuperResolutionFile(
         inputPath: String,
         outputPath: String,
-        maxOutputPixels: Long
+        maxOutputPixels: Long,
+        debugSr: Boolean = false,
+        debugDirectory: String = "",
+        zoomRatio: Float = 1.0f
     ): ImageFileSuperResResult? {
         if (!isLoaded()) {
             Log.e(SR_TAG, "capture-file inference skipped: native pipeline is not loaded")
             return null
         }
         val arr = nativeRunSuperResolutionFile(
-            nativePtr, inputPath, outputPath, maxOutputPixels
+            nativePtr, inputPath, outputPath, maxOutputPixels,
+            debugSr, debugDirectory, zoomRatio
         ) ?: run {
             Log.e(
                 SR_TAG,
@@ -399,7 +403,8 @@ object NativeBridge {
     private external fun nativeGetLastError(ptr: Long): String?
     private external fun nativeRunSuperResolution(ptr: Long, jobId: Int): Array<Any>?
     private external fun nativeRunSuperResolutionFile(
-        ptr: Long, inputPath: String, outputPath: String, maxOutputPixels: Long
+        ptr: Long, inputPath: String, outputPath: String, maxOutputPixels: Long,
+        debugSr: Boolean, debugDirectory: String, zoomRatio: Float
     ): Array<Any>?
     private external fun nativeExportMergedImageFile(
         ptr: Long, jobId: Int, outputPath: String, jpegQuality: Int,

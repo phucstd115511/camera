@@ -504,7 +504,8 @@ jobject Java_com_magiccam_native_NativeBridge_nativeRunSuperResolution(
 // including a descriptive error entry when the native pipeline reports failure.
 jobject Java_com_magiccam_native_NativeBridge_nativeRunSuperResolutionFile(
     JNIEnv* env, jobject self, jlong ptr,
-    jstring inputPath, jstring outputPath, jlong maxOutputPixels) {
+    jstring inputPath, jstring outputPath, jlong maxOutputPixels,
+    jboolean debugSr, jstring debugDirectory, jfloat zoomRatio) {
     clearJniException(self, env);
     (void)ptr;
     auto* p = pipeline();
@@ -528,9 +529,44 @@ jobject Java_com_magiccam_native_NativeBridge_nativeRunSuperResolutionFile(
         return nullptr;
     }
 
+    bool effectiveDebugSr = debugSr == JNI_TRUE && debugDirectory != nullptr;
+    const char* debugChars = nullptr;
+    std::string debugPath;
+    if (effectiveDebugSr) {
+        debugChars = env->GetStringUTFChars(debugDirectory, nullptr);
+        if (!debugChars || debugChars[0] == '\0') {
+            effectiveDebugSr = false;
+            if (debugChars) env->ReleaseStringUTFChars(debugDirectory, debugChars);
+            debugChars = nullptr;
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            __android_log_print(ANDROID_LOG_WARN, "MAGICCAM_SR",
+                                "DEBUG_SR disabled: debug directory could not be read");
+        } else {
+            try {
+                debugPath.assign(debugChars);
+            } catch (...) {
+                effectiveDebugSr = false;
+                debugPath.clear();
+                __android_log_print(ANDROID_LOG_WARN, "MAGICCAM_SR",
+                                    "DEBUG_SR disabled: could not copy debug directory path");
+            }
+        }
+    }
+
     zoomforge::ImageFileSuperResResult result;
-    const int32_t rc = p->runSuperResolutionFile(
-        inputChars, outputChars, static_cast<std::uint64_t>(maxOutputPixels), result);
+    int32_t rc = -1;
+    try {
+        rc = p->runSuperResolutionFile(
+            inputChars, outputChars, static_cast<std::uint64_t>(maxOutputPixels),
+            effectiveDebugSr, debugPath, zoomRatio, result);
+    } catch (const std::exception& error) {
+        result.error = std::string("capture-file SR JNI pipeline exception: ") + error.what();
+        try { p->setError(result.error); } catch (...) {}
+    } catch (...) {
+        result.error = "capture-file SR JNI pipeline failed with an unknown exception";
+        try { p->setError(result.error); } catch (...) {}
+    }
+    if (debugChars) env->ReleaseStringUTFChars(debugDirectory, debugChars);
     env->ReleaseStringUTFChars(inputPath, inputChars);
     env->ReleaseStringUTFChars(outputPath, outputChars);
     if (rc != 0 || !result.ok) {
