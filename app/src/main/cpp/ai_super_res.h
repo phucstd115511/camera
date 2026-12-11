@@ -34,16 +34,19 @@ struct SuperResConfig {
     float claheClip = 2.0f;       // CLAHE clip limit
     int claheGrid = 8;            // CLAHE grid size
     float sharpenAmount = 0.35f;  // unsharp mask amount (0 = off)
+    bool DEBUG_SR = false;        // Optional debug artifact generation; disabled by default.
     std::string inputBlobName = "data";
     std::string outputBlobName = "output";
 };
 
 struct SuperResResult {
     bool ok = false;
-    cv::Mat output;               // CV_8UC3 BGR, scaled-up image
+    cv::Mat output;               // CV_8UC3 BGR, scaled-up, post-processed image
+    cv::Mat rawOutput;            // Debug-only snapshot after tile blend, before post-processing.
     double totalMs = 0.0;
     double tileMs = 0.0;
     double postMs = 0.0;
+    double debugSnapshotMs = 0.0;
     int tilesProcessed = 0;
     std::string error;
     std::string backend;          // "ncnn-vulkan" / "ncnn-cpu" / "none"

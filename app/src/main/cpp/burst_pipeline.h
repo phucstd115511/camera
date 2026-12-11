@@ -165,6 +165,9 @@ public:
         const std::string& inputPath,
         const std::string& outputPath,
         std::uint64_t maxOutputPixels,
+        bool debugSr,
+        const std::string& debugDirectory,
+        float zoomRatio,
         ImageFileSuperResResult& outResult) = 0;
 
     virtual void shutdownSuperRes() = 0;

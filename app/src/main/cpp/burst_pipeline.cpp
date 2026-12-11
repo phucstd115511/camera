@@ -18,13 +18,17 @@
 #include <cstdio>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
+#include <fstream>
+#include <iomanip>
 #include <iterator>
 #include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -69,6 +73,558 @@ long long fileSizeOrMinusOne(const std::string& path) {
     struct stat info {};
     if (stat(path.c_str(), &info) != 0 || info.st_size < 0) return -1;
     return static_cast<long long>(info.st_size);
+}
+
+struct SrDebugStats {
+    bool cropped = false;
+    cv::Rect crop;
+    size_t cellCount = 0;
+    double minRatio = -1.0;
+    double medianRatio = -1.0;
+    double p90Ratio = -1.0;
+    double belowThresholdPercent = -1.0;
+    double boundaryVariance = -1.0;
+    double insideTileVariance = -1.0;
+    double boundaryToInsideRatio = -1.0;
+    double boundaryDeltaPercent = -1.0;
+    size_t boundaryPixels = 0;
+    size_t insidePixels = 0;
+};
+
+bool safeWriteDebugPng(const std::string& path, const cv::Mat& image,
+                       const char* name) noexcept {
+    try {
+        if (image.empty()) {
+            SR_LOGW("DEBUG_SR artifact skipped name=%s reason=empty image", name);
+            return false;
+        }
+        if (!cv::imwrite(path, image)) {
+            SR_LOGW("DEBUG_SR artifact write failed name=%s path=%s reason=imwrite returned false",
+                    name, path.c_str());
+            return false;
+        }
+        SR_LOGI("DEBUG_SR artifact saved name=%s dimensions=%dx%d bytes=%lld",
+                name, image.cols, image.rows, fileSizeOrMinusOne(path));
+        return true;
+    } catch (const cv::Exception& error) {
+        SR_LOGW("DEBUG_SR artifact write failed name=%s reason=%s", name, error.what());
+    } catch (const std::exception& error) {
+        SR_LOGW("DEBUG_SR artifact write failed name=%s reason=%s", name, error.what());
+    } catch (...) {
+        SR_LOGW("DEBUG_SR artifact write failed name=%s reason=unknown exception", name);
+    }
+    return false;
+}
+
+cv::Rect debugCropRect(const cv::Mat& image, bool& cropped) {
+    constexpr std::uint64_t kMaxDebugPixels = 60'000'000ULL;
+    constexpr int kDebugCropEdge = 2048;
+    cropped = image.total() > kMaxDebugPixels;
+    if (!cropped) return cv::Rect(0, 0, image.cols, image.rows);
+    const int width = std::min(kDebugCropEdge, image.cols);
+    const int height = std::min(kDebugCropEdge, image.rows);
+    return cv::Rect((image.cols - width) / 2, (image.rows - height) / 2,
+                    width, height);
+}
+
+bool makeDebugBicubic(const cv::Mat& input, const cv::Mat& raw,
+                      const cv::Rect& rawCrop, bool cropped, int scale,
+                      cv::Mat& bicubic) {
+    if (input.empty() || raw.empty() || scale <= 0) return false;
+    if (!cropped) {
+        cv::resize(input, bicubic, raw.size(), 0.0, 0.0, cv::INTER_CUBIC);
+        return !bicubic.empty() && bicubic.size() == raw.size();
+    }
+
+    // Generate only the matching center crop for very large outputs rather
+    // than allocating a full >60 MP bicubic reference image.
+    const int sourceX0 = std::max(0, rawCrop.x / scale - 2);
+    const int sourceY0 = std::max(0, rawCrop.y / scale - 2);
+    const int sourceX1 = std::min(
+        input.cols, (rawCrop.x + rawCrop.width + scale - 1) / scale + 2);
+    const int sourceY1 = std::min(
+        input.rows, (rawCrop.y + rawCrop.height + scale - 1) / scale + 2);
+    if (sourceX1 <= sourceX0 || sourceY1 <= sourceY0) return false;
+
+    const cv::Rect inputCrop(sourceX0, sourceY0,
+                             sourceX1 - sourceX0, sourceY1 - sourceY0);
+    cv::Mat upscaledPatch;
+    cv::resize(input(inputCrop), upscaledPatch,
+               cv::Size(inputCrop.width * scale, inputCrop.height * scale),
+               0.0, 0.0, cv::INTER_CUBIC);
+    const cv::Rect localCrop(rawCrop.x - sourceX0 * scale,
+                             rawCrop.y - sourceY0 * scale,
+                             rawCrop.width, rawCrop.height);
+    if (localCrop.x < 0 || localCrop.y < 0 ||
+        localCrop.x > upscaledPatch.cols - localCrop.width ||
+        localCrop.y > upscaledPatch.rows - localCrop.height) {
+        return false;
+    }
+    bicubic = upscaledPatch(localCrop).clone();
+    return !bicubic.empty() && bicubic.size() == rawCrop.size();
+}
+
+double laplacianVarianceInRect(const cv::Mat& laplacian, const cv::Rect& rect) {
+    if (rect.width < 3 || rect.height < 3) return -1.0;
+    cv::Scalar mean;
+    cv::Scalar deviation;
+    cv::meanStdDev(laplacian(rect), mean, deviation);
+    const double variance = deviation[0] * deviation[0];
+    return std::isfinite(variance) ? variance : -1.0;
+}
+
+struct CellSharpnessStats {
+    size_t count = 0;
+    double minRatio = -1.0;
+    double medianRatio = -1.0;
+    double p90Ratio = -1.0;
+    double belowThresholdPercent = -1.0;
+};
+
+CellSharpnessStats analyzeCellSharpness(const cv::Mat& raw,
+                                        const cv::Mat& bicubic) {
+    CellSharpnessStats result;
+    if (raw.empty() || bicubic.empty() || raw.size() != bicubic.size() ||
+        raw.type() != CV_8UC3 || bicubic.type() != CV_8UC3) return result;
+
+    cv::Mat rawYCrCb;
+    cv::Mat bicubicYCrCb;
+    cv::Mat rawY;
+    cv::Mat bicubicY;
+    cv::Mat rawLaplacian;
+    cv::Mat bicubicLaplacian;
+    cv::cvtColor(raw, rawYCrCb, cv::COLOR_BGR2YCrCb);
+    cv::cvtColor(bicubic, bicubicYCrCb, cv::COLOR_BGR2YCrCb);
+    cv::extractChannel(rawYCrCb, rawY, 0);
+    cv::extractChannel(bicubicYCrCb, bicubicY, 0);
+    cv::Laplacian(rawY, rawLaplacian, CV_16S, 3);
+    cv::Laplacian(bicubicY, bicubicLaplacian, CV_16S, 3);
+
+    constexpr int kCellSize = 64;
+    constexpr double kVarianceEpsilon = 1e-6;
+    std::vector<double> ratios;
+    ratios.reserve(static_cast<size_t>((raw.cols + kCellSize - 1) / kCellSize) *
+                   static_cast<size_t>((raw.rows + kCellSize - 1) / kCellSize));
+    size_t belowThreshold = 0;
+    for (int y = 0; y < raw.rows; y += kCellSize) {
+        for (int x = 0; x < raw.cols; x += kCellSize) {
+            const cv::Rect cell(x, y, std::min(kCellSize, raw.cols - x),
+                                std::min(kCellSize, raw.rows - y));
+            if (cell.width < 3 || cell.height < 3) continue;
+            const double rawVariance = laplacianVarianceInRect(rawLaplacian, cell);
+            const double bicubicVariance = laplacianVarianceInRect(bicubicLaplacian, cell);
+            if (rawVariance < 0.0 || bicubicVariance < 0.0) continue;
+            const double ratio = bicubicVariance > kVarianceEpsilon
+                ? rawVariance / bicubicVariance
+                : (rawVariance > kVarianceEpsilon ? 1'000'000.0 : 1.0);
+            if (!std::isfinite(ratio)) continue;
+            ratios.push_back(ratio);
+            if (ratio < 1.2) ++belowThreshold;
+        }
+    }
+    if (ratios.empty()) return result;
+    std::sort(ratios.begin(), ratios.end());
+    const auto quantile = [&ratios](double fraction) {
+        const size_t index = static_cast<size_t>(std::ceil(
+            fraction * static_cast<double>(ratios.size() - 1)));
+        return ratios[std::min(index, ratios.size() - 1)];
+    };
+    result.count = ratios.size();
+    result.minRatio = ratios.front();
+    result.medianRatio = quantile(0.50);
+    result.p90Ratio = quantile(0.90);
+    result.belowThresholdPercent =
+        100.0 * static_cast<double>(belowThreshold) / ratios.size();
+    return result;
+}
+
+struct TileBoundaryStats {
+    double boundaryVariance = -1.0;
+    double insideTileVariance = -1.0;
+    double ratio = -1.0;
+    double deltaPercent = -1.0;
+    size_t boundaryPixels = 0;
+    size_t insidePixels = 0;
+};
+
+TileBoundaryStats analyzeTileBoundaries(const cv::Mat& raw,
+                                        const cv::Rect& crop,
+                                        int fullWidth, int fullHeight,
+                                        int tileSize, int overlap, int scale) {
+    TileBoundaryStats result;
+    if (raw.empty() || raw.type() != CV_8UC3 || tileSize <= overlap || scale <= 0) {
+        return result;
+    }
+    const int stride = (tileSize - overlap) * scale;
+    const int band = std::max(1, overlap * scale / 2);
+    if (stride <= 0) return result;
+
+    cv::Mat yCrCb;
+    cv::Mat yChannel;
+    cv::Mat laplacian;
+    cv::cvtColor(raw, yCrCb, cv::COLOR_BGR2YCrCb);
+    cv::extractChannel(yCrCb, yChannel, 0);
+    cv::Laplacian(yChannel, laplacian, CV_16S, 3);
+    double boundarySum = 0.0;
+    double boundarySquares = 0.0;
+    double insideSum = 0.0;
+    double insideSquares = 0.0;
+    for (int y = 0; y < laplacian.rows; ++y) {
+        const int globalY = crop.y + y;
+        const auto* row = laplacian.ptr<std::int16_t>(y);
+        int nearestYLine = ((globalY + stride / 2) / stride) * stride;
+        const bool nearYBoundary = nearestYLine > 0 && nearestYLine < fullHeight &&
+            std::abs(globalY - nearestYLine) <= band;
+        for (int x = 0; x < laplacian.cols; ++x) {
+            const int globalX = crop.x + x;
+            const int nearestXLine = ((globalX + stride / 2) / stride) * stride;
+            const bool nearXBoundary = nearestXLine > 0 && nearestXLine < fullWidth &&
+                std::abs(globalX - nearestXLine) <= band;
+            const double value = row[x];
+            if (nearXBoundary || nearYBoundary) {
+                boundarySum += value;
+                boundarySquares += value * value;
+                ++result.boundaryPixels;
+            } else {
+                insideSum += value;
+                insideSquares += value * value;
+                ++result.insidePixels;
+            }
+        }
+    }
+    const auto variance = [](double sum, double squares, size_t count) {
+        if (count == 0) return -1.0;
+        const double n = static_cast<double>(count);
+        const double mean = sum / n;
+        const double value = std::max(0.0, squares / n - mean * mean);
+        return std::isfinite(value) ? value : -1.0;
+    };
+    result.boundaryVariance = variance(boundarySum, boundarySquares,
+                                       result.boundaryPixels);
+    result.insideTileVariance = variance(insideSum, insideSquares,
+                                         result.insidePixels);
+    if (result.boundaryVariance >= 0.0 && result.insideTileVariance >= 0.0) {
+        result.ratio = result.boundaryVariance /
+            std::max(result.insideTileVariance, 1e-6);
+        result.deltaPercent = result.insideTileVariance > 1e-6
+            ? (result.boundaryVariance - result.insideTileVariance) /
+                result.insideTileVariance * 100.0
+            : 0.0;
+    }
+    return result;
+}
+
+SrDebugStats writeDebugInputArtifacts(const std::string& directory,
+                                      const cv::Mat& inputRoi,
+                                      const cv::Mat& rawOutput,
+                                      const zoomforge::SuperResConfig& config) noexcept {
+    SrDebugStats stats;
+    if (directory.empty()) {
+        SR_LOGW("DEBUG_SR artifacts skipped reason=debug directory unavailable");
+        return stats;
+    }
+    try {
+        safeWriteDebugPng(directory + "/input_sr.png", inputRoi, "input_sr.png");
+        if (!inputRoi.empty()) {
+            cv::Mat tileGrid = inputRoi.clone();
+            const int stride = std::max(1, config.tileSize - config.overlap);
+            for (int y = 0; y < inputRoi.rows; y += stride) {
+                for (int x = 0; x < inputRoi.cols; x += stride) {
+                    const cv::Rect tile(x, y,
+                        std::min(config.tileSize, inputRoi.cols - x),
+                        std::min(config.tileSize, inputRoi.rows - y));
+                    cv::rectangle(tileGrid, tile, cv::Scalar(0, 255, 0), 1,
+                                  cv::LINE_AA);
+                }
+            }
+            safeWriteDebugPng(directory + "/tile_grid.png", tileGrid,
+                              "tile_grid.png");
+        }
+        if (rawOutput.empty()) {
+            SR_LOGW("DEBUG_SR raw artifacts unavailable reason=raw snapshot failed");
+            return stats;
+        }
+
+        stats.crop = debugCropRect(rawOutput, stats.cropped);
+        const cv::Mat rawForDebug = rawOutput(stats.crop);
+        safeWriteDebugPng(directory + "/sr_raw.png", rawForDebug, "sr_raw.png");
+        if (stats.cropped) {
+            SR_LOGI("DEBUG_SR raw output exceeds 60 MP; saving center crop x=%d y=%d w=%d h=%d",
+                    stats.crop.x, stats.crop.y, stats.crop.width, stats.crop.height);
+        }
+
+        try {
+            cv::Mat bicubic;
+            if (!makeDebugBicubic(inputRoi, rawOutput, stats.crop,
+                                  stats.cropped, config.scale, bicubic)) {
+                SR_LOGW("DEBUG_SR bicubic reference skipped reason=resize/crop failed");
+                return stats;
+            }
+            safeWriteDebugPng(directory + "/bicubic_same.png", bicubic,
+                              "bicubic_same.png");
+            const CellSharpnessStats cellStats =
+                analyzeCellSharpness(rawForDebug, bicubic);
+            stats.cellCount = cellStats.count;
+            stats.minRatio = cellStats.minRatio;
+            stats.medianRatio = cellStats.medianRatio;
+            stats.p90Ratio = cellStats.p90Ratio;
+            stats.belowThresholdPercent = cellStats.belowThresholdPercent;
+            const TileBoundaryStats boundaryStats = analyzeTileBoundaries(
+                rawForDebug, stats.crop, rawOutput.cols, rawOutput.rows,
+                config.tileSize, config.overlap, config.scale);
+            stats.boundaryVariance = boundaryStats.boundaryVariance;
+            stats.insideTileVariance = boundaryStats.insideTileVariance;
+            stats.boundaryToInsideRatio = boundaryStats.ratio;
+            stats.boundaryDeltaPercent = boundaryStats.deltaPercent;
+            stats.boundaryPixels = boundaryStats.boundaryPixels;
+            stats.insidePixels = boundaryStats.insidePixels;
+            SR_LOGI("DEBUG_SR 64x64 sharpness ratio raw/bicubic min=%.4f median=%.4f "
+                    "p90=%.4f cellsBelow1_2Percent=%.2f cellCount=%zu",
+                    stats.minRatio, stats.medianRatio, stats.p90Ratio,
+                    stats.belowThresholdPercent, stats.cellCount);
+            SR_LOGI("DEBUG_SR tile-boundary sharpness laplacianVariance boundary=%.4f "
+                    "insideTile=%.4f ratio=%.4f deltaPercent=%.2f "
+                    "boundaryPixels=%zu insidePixels=%zu cropOrigin=%d,%d",
+                    stats.boundaryVariance, stats.insideTileVariance,
+                    stats.boundaryToInsideRatio, stats.boundaryDeltaPercent,
+                    stats.boundaryPixels, stats.insidePixels,
+                    stats.crop.x, stats.crop.y);
+        } catch (const cv::Exception& error) {
+            SR_LOGW("DEBUG_SR comparison analysis failed reason=%s", error.what());
+        } catch (const std::exception& error) {
+            SR_LOGW("DEBUG_SR comparison analysis failed reason=%s", error.what());
+        } catch (...) {
+            SR_LOGW("DEBUG_SR comparison analysis failed reason=unknown exception");
+        }
+    } catch (const cv::Exception& error) {
+        SR_LOGW("DEBUG_SR intermediate artifacts failed reason=%s", error.what());
+    } catch (const std::exception& error) {
+        SR_LOGW("DEBUG_SR intermediate artifacts failed reason=%s", error.what());
+    } catch (...) {
+        SR_LOGW("DEBUG_SR intermediate artifacts failed reason=unknown exception");
+    }
+    return stats;
+}
+
+std::uint64_t saturatingMultiply(std::uint64_t lhs, std::uint64_t rhs) {
+    if (rhs != 0 && lhs > std::numeric_limits<std::uint64_t>::max() / rhs) {
+        return std::numeric_limits<std::uint64_t>::max();
+    }
+    return lhs * rhs;
+}
+
+std::uint64_t saturatingAdd(std::uint64_t lhs, std::uint64_t rhs) {
+    if (lhs > std::numeric_limits<std::uint64_t>::max() - rhs) {
+        return std::numeric_limits<std::uint64_t>::max();
+    }
+    return lhs + rhs;
+}
+
+std::uint64_t estimateDebugWorkingBytes(const cv::Mat& decodedCapture,
+                                       const cv::Mat& inputRoi,
+                                       const cv::Mat& rawOutput,
+                                       int tileSize, int scale,
+                                       bool debugEnabled) {
+    const std::uint64_t captureBytes = saturatingMultiply(
+        static_cast<std::uint64_t>(decodedCapture.total()),
+        static_cast<std::uint64_t>(decodedCapture.elemSize()));
+    const std::uint64_t rawPixels = static_cast<std::uint64_t>(rawOutput.total());
+    std::uint64_t estimate = saturatingAdd(
+        captureBytes, saturatingMultiply(rawPixels, 7)); // stitched BGR + float weights
+    estimate = saturatingAdd(estimate, saturatingMultiply(rawPixels, 3)); // post-processed output
+    if (debugEnabled) {
+        estimate = saturatingAdd(estimate, saturatingMultiply(rawPixels, 3)); // raw snapshot
+        const std::uint64_t debugPixels = std::min<std::uint64_t>(
+            rawPixels, 60'000'000ULL);
+        estimate = saturatingAdd(estimate, saturatingMultiply(debugPixels, 3)); // bicubic reference
+        const std::uint64_t inputPixels = static_cast<std::uint64_t>(inputRoi.total());
+        estimate = saturatingAdd(estimate, saturatingMultiply(inputPixels, 3)); // async input snapshot
+        estimate = saturatingAdd(estimate, saturatingMultiply(inputPixels, 3)); // tile-grid copy
+    }
+    const std::uint64_t inputTilePixels = std::min<std::uint64_t>(
+        static_cast<std::uint64_t>(std::max(0, tileSize)),
+        static_cast<std::uint64_t>(std::max(0, inputRoi.cols))) *
+        std::min<std::uint64_t>(
+            static_cast<std::uint64_t>(std::max(0, tileSize)),
+            static_cast<std::uint64_t>(std::max(0, inputRoi.rows)));
+    const std::uint64_t tileOutputPixels = saturatingMultiply(
+        inputTilePixels, saturatingMultiply(static_cast<std::uint64_t>(std::max(0, scale)),
+                                            static_cast<std::uint64_t>(std::max(0, scale))));
+    estimate = saturatingAdd(estimate, saturatingMultiply(tileOutputPixels, 3));
+    return estimate;
+}
+
+void writeDebugMetricsJson(const std::string& directory,
+                           int captureWidth, int captureHeight,
+                           long long captureFileBytes,
+                           const cv::Rect& roi,
+                           const cv::Mat& rawOutput,
+                           const cv::Mat& finalOutput,
+                           int scale, int tileSize, int overlap,
+                           float zoomRatio, int tilesProcessed,
+                           std::uint64_t estimatedMemoryBytes,
+                           double decodeMs, double inferenceMs,
+                           double debugSnapshotMs, double debugInputSnapshotMs,
+                           double tileMs, double postMs, double compositeMs,
+                           double encodeMs, double debugArtifactsMs,
+                           double totalMs, const SrDebugStats& stats) noexcept {
+    try {
+        std::ofstream metrics(directory + "/metrics.json",
+                              std::ios::out | std::ios::binary | std::ios::trunc);
+        if (!metrics) {
+            SR_LOGW("DEBUG_SR metrics write failed reason=could not open metrics.json");
+            return;
+        }
+        const char* cropNote = rawOutput.empty()
+            ? "raw snapshot unavailable"
+            : (stats.cropped ? "center crop saved because sr_raw exceeded 60 MP"
+                             : "full sr_raw and bicubic outputs saved");
+        metrics << std::fixed << std::setprecision(3)
+                << "{\n"
+                << "  \"inputCapture\": {\"width\": " << captureWidth
+                << ", \"height\": " << captureHeight
+                << ", \"fileBytes\": " << captureFileBytes << "},\n"
+                << "  \"inputSr\": {\"width\": " << roi.width
+                << ", \"height\": " << roi.height << "},\n"
+                << "  \"roi\": {\"x\": " << roi.x
+                << ", \"y\": " << roi.y
+                << ", \"width\": " << roi.width
+                << ", \"height\": " << roi.height << "},\n"
+                << "  \"srRaw\": {\"width\": " << rawOutput.cols
+                << ", \"height\": " << rawOutput.rows
+                << ", \"debugCenterCrop\": " << (stats.cropped ? "true" : "false")
+                << ", \"cropX\": " << stats.crop.x
+                << ", \"cropY\": " << stats.crop.y
+                << ", \"savedWidth\": " << stats.crop.width
+                << ", \"savedHeight\": " << stats.crop.height
+                << ", \"cropNote\": \"" << cropNote << "\"},\n"
+                << "  \"bicubicSame\": {\"width\": " << stats.crop.width
+                << ", \"height\": " << stats.crop.height
+                << ", \"cropNote\": \"" << cropNote << "\"},\n"
+                << "  \"output\": {\"width\": " << finalOutput.cols
+                << ", \"height\": " << finalOutput.rows << "},\n"
+                << "  \"scale\": " << scale << ",\n"
+                << "  \"tileSize\": " << tileSize << ",\n"
+                << "  \"overlap\": " << overlap << ",\n"
+                << "  \"zoomRatio\": " << zoomRatio << ",\n"
+                << "  \"tilesProcessed\": " << tilesProcessed << ",\n"
+                << "  \"estimatedWorkingBytes\": " << estimatedMemoryBytes << ",\n"
+                << "  \"sharpnessRatio64x64\": {\"min\": " << stats.minRatio
+                << ", \"median\": " << stats.medianRatio
+                << ", \"p90\": " << stats.p90Ratio
+                << ", \"below1_2Percent\": " << stats.belowThresholdPercent
+                << ", \"cellCount\": " << stats.cellCount << "},\n"
+                << "  \"tileBoundarySharpness\": {\"boundaryVariance\": "
+                << stats.boundaryVariance << ", \"insideTileVariance\": "
+                << stats.insideTileVariance << ", \"ratio\": "
+                << stats.boundaryToInsideRatio << ", \"deltaPercent\": "
+                << stats.boundaryDeltaPercent << ", \"boundaryPixels\": "
+                << stats.boundaryPixels << ", \"insidePixels\": "
+                << stats.insidePixels << "},\n"
+                << "  \"timingsMs\": {\"decode\": " << decodeMs
+                << ", \"inference\": " << inferenceMs
+                << ", \"debugSnapshot\": " << debugSnapshotMs
+                << ", \"debugInputSnapshot\": " << debugInputSnapshotMs
+                << ", \"tile\": " << tileMs
+                << ", \"post\": " << postMs
+                << ", \"composite\": " << compositeMs
+                << ", \"jpegEncode\": " << encodeMs
+                << ", \"debugArtifactsAsync\": " << debugArtifactsMs
+                << ", \"total\": " << totalMs << "}\n"
+                << "}\n";
+        metrics.flush();
+        if (!metrics) {
+            SR_LOGW("DEBUG_SR metrics write failed reason=stream error");
+            return;
+        }
+        SR_LOGI("DEBUG_SR metrics saved path=%s", (directory + "/metrics.json").c_str());
+    } catch (const std::exception& error) {
+        SR_LOGW("DEBUG_SR metrics write failed reason=%s", error.what());
+    } catch (...) {
+        SR_LOGW("DEBUG_SR metrics write failed reason=unknown exception");
+    }
+}
+
+bool scheduleDebugArtifactsAsync(
+    const std::string& directoryPath,
+    cv::Mat inputRoi,
+    cv::Mat rawOutput,
+    const cv::Mat& finalOutputReference,
+    int captureWidth, int captureHeight,
+    long long captureFileBytes,
+    cv::Rect roi,
+    int scale, int tileSize, int overlap,
+    float zoomRatio, int tilesProcessed,
+    std::uint64_t estimatedMemoryBytes,
+    double decodeMs, double inferenceMs,
+    double debugSnapshotMs, double debugInputSnapshotMs,
+    double tileMs, double postMs, double compositeMs,
+    double encodeMs, double totalMs) noexcept {
+    try {
+        std::string directory(directoryPath);
+        cv::Mat finalOutput(finalOutputReference);
+        std::thread worker(
+            [directory = std::move(directory),
+             inputRoi = std::move(inputRoi),
+             rawOutput = std::move(rawOutput),
+             finalOutput = std::move(finalOutput),
+             captureWidth, captureHeight, captureFileBytes, roi,
+             scale, tileSize, overlap, zoomRatio, tilesProcessed,
+             estimatedMemoryBytes, decodeMs, inferenceMs,
+             debugSnapshotMs, debugInputSnapshotMs, tileMs, postMs, compositeMs,
+             encodeMs, totalMs]() mutable {
+                const auto debugStart = std::chrono::steady_clock::now();
+                SrDebugStats stats;
+                try {
+                    zoomforge::SuperResConfig config;
+                    config.scale = scale;
+                    config.tileSize = tileSize;
+                    config.overlap = overlap;
+                    stats = writeDebugInputArtifacts(
+                        directory, inputRoi, rawOutput, config);
+                    safeWriteDebugPng(directory + "/final.png", finalOutput,
+                                      "final.png");
+                } catch (const cv::Exception& error) {
+                    SR_LOGW("DEBUG_SR asynchronous artifact write failed without affecting capture: %s",
+                            error.what());
+                } catch (const std::exception& error) {
+                    SR_LOGW("DEBUG_SR asynchronous artifact write failed without affecting capture: %s",
+                            error.what());
+                } catch (...) {
+                    SR_LOGW("DEBUG_SR asynchronous artifact write failed without affecting capture: unknown exception");
+                }
+                const double debugArtifactsMs = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - debugStart).count();
+                writeDebugMetricsJson(
+                    directory, captureWidth, captureHeight, captureFileBytes,
+                    roi, rawOutput, finalOutput, scale, tileSize, overlap,
+                    zoomRatio, tilesProcessed, estimatedMemoryBytes,
+                    decodeMs, inferenceMs, debugSnapshotMs,
+                    debugInputSnapshotMs, tileMs, postMs, compositeMs,
+                    encodeMs, debugArtifactsMs, totalMs, stats);
+                SR_LOGI("DEBUG_SR asynchronous artifacts completed directory=%s durationMs=%.3f",
+                        directory.c_str(), debugArtifactsMs);
+            });
+        try {
+            worker.detach();
+        } catch (const std::exception& error) {
+            SR_LOGW("DEBUG_SR worker detach failed; joining diagnostics worker reason=%s",
+                    error.what());
+            if (worker.joinable()) {
+                try { worker.join(); } catch (...) {}
+            }
+            return false;
+        }
+        SR_LOGI("DEBUG_SR asynchronous artifact save scheduled path=%s",
+                directoryPath.c_str());
+        return true;
+    } catch (const std::exception& error) {
+        SR_LOGW("DEBUG_SR asynchronous artifact save could not be scheduled: %s",
+                error.what());
+    } catch (...) {
+        SR_LOGW("DEBUG_SR asynchronous artifact save could not be scheduled: unknown exception");
+    }
+    return false;
 }
 
 bool shouldRetrySuperResOnCpu(const std::string& error) {
@@ -819,9 +1375,22 @@ public:
         const std::string& inputPath,
         const std::string& outputPath,
         std::uint64_t maxOutputPixels,
+        bool debugSr,
+        const std::string& debugDirectory,
+        float zoomRatio,
         ImageFileSuperResResult& outResult) override {
         outResult = ImageFileSuperResResult{};
         const auto totalStart = std::chrono::steady_clock::now();
+        const bool debugEnabled = debugSr && !debugDirectory.empty();
+        if (debugSr && debugDirectory.empty()) {
+            SR_LOGW("DEBUG_SR disabled for this capture reason=debug directory unavailable");
+        }
+        double decodeMs = 0.0;
+        double compositeMs = 0.0;
+        double debugSnapshotMs = 0.0;
+        double debugInputSnapshotMs = 0.0;
+        std::uint64_t estimatedMemoryBytes = 0;
+        const long long captureFileBytes = fileSizeOrMinusOne(inputPath);
         std::string temporaryOutputPath;
         const auto fail = [this, &outResult, &temporaryOutputPath](
                               const std::string& reason) -> int32_t {
@@ -843,7 +1412,10 @@ public:
         try {
             // OpenCV applies EXIF orientation by default; the output JPEG is
             // written with normalized pixels and no huge Android Bitmap.
+            const auto decodeStart = std::chrono::steady_clock::now();
             cv::Mat image = cv::imread(inputPath, cv::IMREAD_COLOR);
+            decodeMs = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - decodeStart).count();
             if (image.empty() || image.type() != CV_8UC3 ||
                 image.cols <= 0 || image.rows <= 0) {
                 return fail("could not decode full-resolution ImageCapture JPEG");
@@ -861,6 +1433,7 @@ public:
                 }
                 baseConfig = srConfig_;
             }
+            baseConfig.DEBUG_SR = debugEnabled;
             const std::uint64_t outputBudget = std::min(
                 maxOutputPixels, baseConfig.maxOutputPixels);
             SuperResRoi roi;
@@ -879,15 +1452,39 @@ public:
             outResult.roiWidth = roi.width;
             outResult.roiHeight = roi.height;
 
-            SR_LOGI("pipeline input source=ImageCapture dimensions=%dx%d "
-                    "decodedOrientationApplied=true inferenceROI=%d,%d,%d,%d "
+            SR_LOGI("pipeline input source=ImageCapture dimensions=%dx%d captureFileBytes=%lld "
+                    "zoomRatio=%.3f decodedOrientationApplied=true inferenceROI=%d,%d,%d,%d "
                     "scale=%d tileSize=%d overlap=%d outputBudget=%llu "
-                    "preInferenceDownscale=false",
-                    image.cols, image.rows, roi.x, roi.y, roi.width, roi.height,
+                    "preInferenceDownscale=false DEBUG_SR=%s debugDirectory=%s",
+                    image.cols, image.rows, captureFileBytes, zoomRatio,
+                    roi.x, roi.y, roi.width, roi.height,
                     baseConfig.scale, baseConfig.tileSize, baseConfig.overlap,
-                    static_cast<unsigned long long>(outputBudget));
+                    static_cast<unsigned long long>(outputBudget),
+                    debugEnabled ? "true" : "false",
+                    debugEnabled ? debugDirectory.c_str() : "disabled");
 
             cv::Mat sourceRoi = image(roiRect);
+            cv::Mat debugInputSnapshot;
+            if (debugEnabled) {
+                const auto inputSnapshotStart = std::chrono::steady_clock::now();
+                try {
+                    // Preserve the original ROI before compositing mutates the
+                    // full-resolution image. PNG encoding/analysis is deferred
+                    // to the background diagnostics worker after capture save.
+                    debugInputSnapshot = sourceRoi.clone();
+                    if (debugInputSnapshot.empty()) {
+                        SR_LOGW("DEBUG_SR input snapshot unavailable reason=clone returned empty");
+                    }
+                } catch (const cv::Exception& error) {
+                    SR_LOGW("DEBUG_SR input snapshot unavailable reason=%s", error.what());
+                } catch (const std::exception& error) {
+                    SR_LOGW("DEBUG_SR input snapshot unavailable reason=%s", error.what());
+                } catch (...) {
+                    SR_LOGW("DEBUG_SR input snapshot unavailable reason=unknown exception");
+                }
+                debugInputSnapshotMs = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - inputSnapshotStart).count();
+            }
             const double sharpnessBefore = laplacianVariance(sourceRoi);
             SuperResResult srResult;
             {
@@ -901,6 +1498,7 @@ public:
                 SuperResConfig processConfig = srConfig_;
                 processConfig.maxOutputPixels = std::min(
                     outputBudget, processConfig.maxOutputPixels);
+                processConfig.DEBUG_SR = debugEnabled;
                 try {
                     srResult = srEngine_->process(sourceRoi, processConfig);
                 } catch (const std::bad_alloc&) {
@@ -918,6 +1516,7 @@ public:
                             gpuError.c_str());
                     SuperResConfig cpuInitConfig = srConfig_;
                     cpuInitConfig.useGpu = false;
+                    cpuInitConfig.DEBUG_SR = debugEnabled;
                     try {
                         srEngine_->shutdown();
                         const int32_t cpuInit = srEngine_->init(
@@ -930,6 +1529,7 @@ public:
                             SuperResConfig cpuProcessConfig = cpuInitConfig;
                             cpuProcessConfig.maxOutputPixels = std::min(
                                 outputBudget, cpuProcessConfig.maxOutputPixels);
+                            cpuProcessConfig.DEBUG_SR = debugEnabled;
                             SuperResResult cpuResult = srEngine_->process(
                                 sourceRoi, cpuProcessConfig);
                             if (cpuResult.ok) {
@@ -954,6 +1554,7 @@ public:
                     }
                 }
             }
+            debugSnapshotMs = srResult.debugSnapshotMs;
             if (!srResult.ok || srResult.output.empty()) {
                 const std::string reason = srResult.error.empty()
                     ? "NCNN returned no capture ROI output" : srResult.error;
@@ -970,11 +1571,18 @@ public:
             outResult.tileMs = srResult.tileMs;
             outResult.backend = srResult.backend;
 
+            if (debugEnabled) {
+                estimatedMemoryBytes = estimateDebugWorkingBytes(
+                    image, sourceRoi, srResult.rawOutput,
+                    baseConfig.tileSize, baseConfig.scale, true);
+            }
+
             // Strategy: full-resolution ImageCapture + centered, x4 SR ROI.
             // The model input remains native-resolution (never downscaled).
             // Downsample only the enhanced ROI to its original location to
             // composite a full-FOV, source-resolution JPEG without allocating
             // the prohibited 12,288x16,384 (201 MP) full-frame output.
+            const auto compositeStart = std::chrono::steady_clock::now();
             cv::Mat enhancedAtSourceSize;
             cv::resize(srResult.output, enhancedAtSourceSize,
                        cv::Size(roi.width, roi.height), 0.0, 0.0,
@@ -1016,6 +1624,8 @@ public:
                     "afterBeforeRatio=%.4f",
                     roi.width, roi.height, roi.width, roi.height,
                     sharpnessBefore, sharpnessAfter, sharpnessRatio);
+            compositeMs = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - compositeStart).count();
 
             const auto encodeStart = std::chrono::steady_clock::now();
             temporaryOutputPath = outputPath + ".tmp.jpg";
@@ -1037,6 +1647,33 @@ public:
             outResult.ok = true;
             outResult.error.clear();
             setError("");
+            SR_LOGI("capture-file SR stage timings decodeMs=%.3f inferenceMs=%.3f "
+                    "debugSnapshotMs=%.3f debugInputSnapshotMs=%.3f "
+                    "tileMs=%.3f postMs=%.3f compositeMs=%.3f "
+                    "jpegEncodeMs=%.3f debugArtifacts=%s totalMs=%.3f "
+                    "estimatedWorkingBytes=%llu",
+                    decodeMs, srResult.totalMs, debugSnapshotMs,
+                    debugInputSnapshotMs, srResult.tileMs,
+                    srResult.postMs, compositeMs, outResult.encodeMs,
+                    debugEnabled ? "scheduled-async" : "disabled",
+                    outResult.totalMs,
+                    static_cast<unsigned long long>(estimatedMemoryBytes));
+            if (debugEnabled) {
+                const bool scheduled = scheduleDebugArtifactsAsync(
+                    debugDirectory, std::move(debugInputSnapshot),
+                    std::move(srResult.rawOutput), image,
+                    outResult.inputWidth, outResult.inputHeight,
+                    captureFileBytes, roiRect,
+                    baseConfig.scale, baseConfig.tileSize, baseConfig.overlap,
+                    zoomRatio, outResult.tilesProcessed, estimatedMemoryBytes,
+                    decodeMs, srResult.totalMs, debugSnapshotMs,
+                    debugInputSnapshotMs, srResult.tileMs,
+                    srResult.postMs, compositeMs, outResult.encodeMs,
+                    outResult.totalMs);
+                if (!scheduled) {
+                    SR_LOGW("DEBUG_SR artifacts were not scheduled; capture output is unaffected");
+                }
+            }
             SR_LOGI("capture-file SR completed source=ImageCapture input=%dx%d "
                     "roi=%d,%d,%d,%d scale=%d modelOutput=%dx%d fileOutput=%dx%d "
                     "strategy=center-ROI-composited-to-full-frame tiles=%d "

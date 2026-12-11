@@ -48,6 +48,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.Observer
+import com.magiccam.BuildConfig
 import com.magiccam.domain.CameraDescriptor
 import com.magiccam.domain.CameraUiState
 import com.magiccam.domain.CaptureMode
@@ -86,6 +87,8 @@ import kotlin.math.roundToInt
 
 private const val TAG = "MagicCam/CameraX"
 private const val SR_TAG = "MAGICCAM_SR"
+// Explicit, default-off diagnostics switch. Enable only in a debug build when collecting SR artifacts.
+private const val DEBUG_SR = false
 private const val FLASH_OFF = 0
 private const val FLASH_AUTO = 1
 private const val FLASH_ON = 2
@@ -878,7 +881,8 @@ open class CameraEngine(appContext: Context?) {
                 Log.i(
                     SR_TAG,
                     "capture pipeline source=ImageCapture dimensions=${captureDimensions?.first}x${captureDimensions?.second} " +
-                        "zoomRatio=${_ui.value.zoomRatio} analysisCropComparison=see burst frame cropRect/sensorCrop logs " +
+                        "captureFileBytes=${File(sourcePath).length()} zoomRatio=${_ui.value.zoomRatio} " +
+                        "analysisCropComparison=see burst frame cropRect/sensorCrop logs " +
                         "stillCropEquality=not-assumed path=${File(sourcePath).name}"
                 )
 
@@ -2275,6 +2279,28 @@ open class CameraEngine(appContext: Context?) {
         if (initFailure != null) return failed("NCNN initialization failed: $initFailure")
 
         val ctx = context ?: return failed("Application context is unavailable")
+        val debugDirectory = if (BuildConfig.DEBUG && DEBUG_SR) {
+            runCatching {
+                File(ctx.cacheDir, "sr_debug/${System.currentTimeMillis()}").also { directory ->
+                    if (!directory.mkdirs() && !directory.isDirectory) {
+                        throw IllegalStateException("Could not create SR debug cache directory")
+                    }
+                }
+            }.onFailure { error ->
+                Log.w(SR_TAG, "DEBUG_SR disabled for this capture: ${error.message ?: error.javaClass.simpleName}", error)
+            }.getOrNull()
+        } else {
+            null
+        }
+        val debugSr = debugDirectory != null
+        val captureFileBytes = File(sourcePath).length()
+        val zoomRatioAtCapture = _ui.value.zoomRatio
+        Log.i(
+            SR_TAG,
+            "capture-file SR request zoomRatio=$zoomRatioAtCapture captureFileBytes=$captureFileBytes " +
+                "DEBUG_SR=$debugSr debugDirectory=${debugDirectory?.absolutePath ?: "disabled"} " +
+                "worker=Dispatchers.IO"
+        )
         outputFile = File(
             ctx.cacheDir,
             "magiccam_sr_${System.currentTimeMillis()}_${System.nanoTime()}.jpg"
@@ -2287,7 +2313,10 @@ open class CameraEngine(appContext: Context?) {
             NativeBridge.runSuperResolutionFile(
                 inputPath = sourcePath,
                 outputPath = outputFile!!.absolutePath,
-                maxOutputPixels = SuperResModelSpec.CAPTURE_ROI_MAX_OUTPUT_PIXELS
+                maxOutputPixels = SuperResModelSpec.CAPTURE_ROI_MAX_OUTPUT_PIXELS,
+                debugSr = debugSr,
+                debugDirectory = debugDirectory?.absolutePath.orEmpty(),
+                zoomRatio = zoomRatioAtCapture
             )
         } catch (error: CancellationException) {
             outputFile?.let { runCatching { it.delete() } }

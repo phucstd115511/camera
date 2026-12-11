@@ -31,9 +31,11 @@
 #if defined(__ANDROID__)
 #include <android/log.h>
 #define SR_LOGI(...) __android_log_print(ANDROID_LOG_INFO, "MAGICCAM_SR", __VA_ARGS__)
+#define SR_LOGW(...) __android_log_print(ANDROID_LOG_WARN, "MAGICCAM_SR", __VA_ARGS__)
 #define SR_LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "MAGICCAM_SR", __VA_ARGS__)
 #else
 #define SR_LOGI(...) ((void)0)
+#define SR_LOGW(...) ((void)0)
 #define SR_LOGE(...) ((void)0)
 #endif
 
@@ -534,6 +536,25 @@ public:
             }
         }
         weight.release();
+
+        // DEBUG_SR is diagnostic-only: snapshot the stitched x4 output before
+        // CLAHE/unsharp. A failed optional clone must never fail inference.
+        if (cfg.DEBUG_SR) {
+            const double debugStart = nowMs();
+            try {
+                res.rawOutput = accum.clone();
+                SR_LOGI("debug raw snapshot captured size=%dx%d bytes=%zu",
+                        res.rawOutput.cols, res.rawOutput.rows,
+                        res.rawOutput.total() * res.rawOutput.elemSize());
+            } catch (const std::exception& error) {
+                res.rawOutput.release();
+                SR_LOGW("debug raw snapshot skipped reason=%s", error.what());
+            } catch (...) {
+                res.rawOutput.release();
+                SR_LOGW("debug raw snapshot skipped reason=unknown exception");
+            }
+            res.debugSnapshotMs = nowMs() - debugStart;
+        }
 
         // --- Post-processing ------------------------------------------------
         const double t2 = nowMs();
