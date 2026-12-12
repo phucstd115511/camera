@@ -2162,10 +2162,7 @@ open class CameraEngine(appContext: Context?) {
         var outputFile: File? = null
         fun failed(reason: String): CaptureImageEnhancement {
             outputFile?.let { runCatching { it.delete() } }
-            val elapsedMs = BurstCaptureConfig.measureMergeAttemptMs(
-                startNs = stageStartNs,
-                nativeTotalMs = merge.totalMs
-            )
+            val elapsedMs = elapsedDisplayMs(startNs)
             Log.e(
                 SR_TAG,
                 "capture-file SR fallback source=ImageCapture path=${File(sourcePath).name} " +
