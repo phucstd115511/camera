@@ -19,7 +19,6 @@ import com.magiccam.BuildConfig
 import com.magiccam.native.NativeBridge
 import java.io.File
 import java.io.FileOutputStream
-import java.security.MessageDigest
 import java.util.Locale
 import java.util.Random
 import java.util.concurrent.atomic.AtomicBoolean
@@ -36,8 +35,7 @@ import org.json.JSONObject
  * the registry currently contains only the verified Real-ESRGAN x4v3 model.
  */
 internal object DebugModelTestHarness {
-    private const val TAG = "MAGICCAM_SR"
-    private const val REGISTRY_TAG = "MAGICCAM_REG"
+    private const val TAG = SuperResModelRegistry.SR_LOG_TAG
     private const val TRUTH_SIZE = 1024
     private const val JPEG_QUALITY = 80
     private val started = AtomicBoolean(false)
@@ -89,7 +87,7 @@ internal object DebugModelTestHarness {
         val backendReports = JSONArray()
         val registryEntries = SuperResModelRegistry.models
         val registryModels = registryEntries.filter {
-            it.verificationStatus == SuperResModelStatus.VERIFIED
+            it.status == SuperResModelStatus.VERIFIED
         }
         val defaultModel = SuperResModelRegistry.defaultModel
         val initialBatteryTempC = batteryTemperatureC(context)
@@ -97,6 +95,7 @@ internal object DebugModelTestHarness {
         val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         val systemMemory = ActivityManager.MemoryInfo().also { info ->
             runCatching { activityManager?.getMemoryInfo(info) }
+                .onFailure { Log.w(TAG, "MODEL_TEST getMemoryInfo failed", it) }
         }
         val device = JSONObject()
             .put("abis", JSONArray(Build.SUPPORTED_ABIS.toList()))
@@ -162,20 +161,37 @@ internal object DebugModelTestHarness {
                     scale = model.scale
                 )
             }
-            val modelCacheRoot = File(context.cacheDir, "magiccam_sr")
+            val modelCacheRoot = File(context.cacheDir, defaultModel.assetDirectory)
+            val logSink = object : SuperResLogSink {
+                override fun info(tag: String, message: String) {
+                    Log.i(tag, message)
+                }
+
+                override fun warn(tag: String, message: String, error: Throwable?) {
+                    if (error != null) Log.w(tag, message, error) else Log.w(tag, message)
+                }
+
+                override fun error(tag: String, message: String, error: Throwable?) {
+                    if (error != null) Log.e(tag, message, error) else Log.e(tag, message)
+                }
+            }
             for (model in registryModels) {
                 val scenes = scenesByModel.getValue(model.id)
-                val modelDir = File(modelCacheRoot, model.id)
-                try {
-                    prepareBundledModelFiles(context, model, modelDir)
+                val modelDir = try {
+                    SuperResModelLoader.prepareAssetsOnly(
+                        model = model,
+                        cacheRoot = modelCacheRoot,
+                        openAsset = { assetPath -> context.assets.open(assetPath) },
+                        logSink = logSink
+                    )
                 } catch (error: Throwable) {
                     val reason = "benchmark asset validation failed: " +
                         (error.message ?: error.javaClass.simpleName)
                     val rejected = SuperResModelRegistry.reject(model.id, reason)
                     Log.e(
-                        REGISTRY_TAG,
-                        "model rejected id=${rejected.id} status=${rejected.verificationStatus.name} " +
-                            "reason=${rejected.rejectionReason}",
+                        TAG,
+                        "model REJECTED id=${rejected.id} status=${rejected.status.name} " +
+                            "reason=${rejected.rejectReason}",
                         error
                     )
                     throw error
@@ -335,8 +351,8 @@ internal object DebugModelTestHarness {
         .put("displayName", model.displayName)
         .put("architecture", model.architecture)
         .put("assetDirectory", model.assetDirectory)
-        .put("paramAssetPath", model.paramAssetPath)
-        .put("binAssetPath", model.binAssetPath)
+        .put("paramAsset", model.paramAsset)
+        .put("binAsset", model.binAsset)
         .put("paramFile", model.paramFile)
         .put("binFile", model.binFile)
         .put("inputBlob", model.inputBlob)
@@ -345,19 +361,14 @@ internal object DebugModelTestHarness {
         .put("outputChannels", model.outputChannels)
         .put("inputColorOrder", model.inputColorOrder)
         .put("outputColorOrder", model.outputColorOrder)
-        .put("inputNormalization", model.inputNormalization)
-        .put("outputNormalization", model.outputNormalization)
+        .put("norm", model.norm)
         .put("license", model.license)
         .put("licenseAssetPaths", JSONArray(model.licenseAssetPaths))
         .put("source", model.source)
-        .put("verificationStatus", model.verificationStatus.name)
-        .put("rejectionReason", model.rejectionReason ?: JSONObject.NULL)
+        .put("status", model.status.name)
+        .put("rejectReason", model.rejectReason ?: JSONObject.NULL)
         .put("tier", model.tier.name)
         .put("paramMagic", model.paramMagic)
-        .put("paramSizeHintBytes", model.paramSizeHintBytes)
-        .put("binSizeHintBytes", model.binSizeHintBytes)
-        .put("paramSha256", model.paramSha256)
-        .put("binSha256", model.binSha256)
         .put("scale", model.scale)
         .put("benchmarkInputWidthPx", TRUTH_SIZE / model.scale)
         .put("benchmarkInputHeightPx", TRUTH_SIZE / model.scale)
@@ -367,100 +378,6 @@ internal object DebugModelTestHarness {
         .put("overlap", model.overlap)
         .put("numThreads", model.numThreads)
         .put("useGpuByDefault", model.useGpu)
-
-    private fun prepareBundledModelFiles(
-        context: Context,
-        model: SuperResModelDescriptor,
-        modelDir: File
-    ) {
-        check(modelDir.mkdirs() || modelDir.isDirectory) {
-            "could not create model-test cache directory: ${modelDir.absolutePath}"
-        }
-        val paramFile = File(modelDir, model.paramFile)
-        val binFile = File(modelDir, model.binFile)
-        if (assetMismatch(paramFile, model.paramSizeHintBytes, model.paramSha256, model.paramMagic) != null) {
-            copyBundledAsset(context, model.paramAssetPath, paramFile)
-        }
-        if (assetMismatch(binFile, model.binSizeHintBytes, model.binSha256) != null) {
-            copyBundledAsset(context, model.binAssetPath, binFile)
-        }
-        val paramMismatch = assetMismatch(
-            paramFile, model.paramSizeHintBytes, model.paramSha256, model.paramMagic
-        )
-        check(paramMismatch == null) {
-            "model-test param verification failed model=${model.id}: $paramMismatch"
-        }
-        val binMismatch = assetMismatch(binFile, model.binSizeHintBytes, model.binSha256)
-        check(binMismatch == null) {
-            "model-test bin verification failed model=${model.id}: $binMismatch"
-        }
-    }
-
-    private fun assetMismatch(
-        file: File,
-        expectedSizeBytes: Long,
-        expectedSha256: String,
-        expectedMagic: String? = null
-    ): String? {
-        if (!file.isFile) return "missing file ${file.name}"
-        if (file.length() != expectedSizeBytes) {
-            return "size mismatch expected=$expectedSizeBytes actual=${file.length()}"
-        }
-        val actualSha256 = sha256File(file)
-        if (!actualSha256.equals(expectedSha256, ignoreCase = true)) {
-            return "SHA-256 mismatch expected=$expectedSha256 actual=$actualSha256"
-        }
-        if (expectedMagic != null) {
-            val actualMagic = runCatching {
-                file.bufferedReader(Charsets.US_ASCII).use { it.readLine()?.trim().orEmpty() }
-            }.getOrElse { return "could not read NCNN param magic: ${it.message}" }
-            if (actualMagic != expectedMagic) {
-                return "NCNN param magic mismatch expected=$expectedMagic actual=$actualMagic"
-            }
-        }
-        return null
-    }
-
-    private fun sha256File(file: File): String {
-        val digest = MessageDigest.getInstance("SHA-256")
-        file.inputStream().use { input ->
-            val buffer = ByteArray(32 * 1024)
-            while (true) {
-                val read = input.read(buffer)
-                if (read < 0) break
-                if (read > 0) digest.update(buffer, 0, read)
-            }
-        }
-        return digest.digest().joinToString(separator = "") { byte ->
-            "%02x".format(byte.toInt() and 0xff)
-        }
-    }
-
-    private fun copyBundledAsset(context: Context, assetPath: String, destination: File) {
-        val temporary = File(destination.parentFile, "${destination.name}.model_test.tmp")
-        runCatching { temporary.delete() }
-        try {
-            context.assets.open(assetPath).use { input ->
-                FileOutputStream(temporary).use { output -> input.copyTo(output) }
-            }
-            check(temporary.isFile && temporary.length() > 0L) {
-                "bundled model asset is empty: $assetPath"
-            }
-            if (destination.exists()) {
-                check(destination.delete()) { "could not replace cached model file: ${destination.name}" }
-            }
-            if (!temporary.renameTo(destination)) {
-                temporary.copyTo(destination, overwrite = true)
-                check(temporary.delete()) { "could not remove temporary model file: ${temporary.name}" }
-            }
-            check(destination.isFile && destination.length() > 0L) {
-                "could not prepare bundled model file: ${destination.absolutePath}"
-            }
-        } catch (error: Throwable) {
-            runCatching { temporary.delete() }
-            throw IllegalStateException("could not copy bundled model asset $assetPath: ${error.message}", error)
-        }
-    }
 
     private fun generateSyntheticScenes(directory: File, scale: Int): List<SyntheticScene> {
         require((scale == 2 || scale == 4) && TRUTH_SIZE % scale == 0) {
@@ -655,7 +572,11 @@ internal object DebugModelTestHarness {
     private fun csv(value: String): String = "\"${value.replace("\"", "\"\"")}\""
 
     private fun parseJson(text: String?): JSONObject? =
-        text?.takeIf(String::isNotBlank)?.let { runCatching { JSONObject(it) }.getOrNull() }
+        text?.takeIf(String::isNotBlank)?.let { raw ->
+            runCatching { JSONObject(raw) }
+                .onFailure { Log.w(TAG, "MODEL_TEST could not parse JSON payload", it) }
+                .getOrNull()
+        }
 
     private fun formatJsonNumber(json: JSONObject, key: String): String {
         if (json.isNull(key)) return "unavailable"
@@ -859,7 +780,9 @@ internal object DebugModelTestHarness {
                 sample()
                 try {
                     Thread.sleep(40L)
-                } catch (_: InterruptedException) {
+                } catch (error: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    Log.w(TAG, "MODEL_TEST memory sampler interrupted", error)
                     break
                 }
             }
@@ -876,6 +799,7 @@ internal object DebugModelTestHarness {
         fun finish(): MemoryReading {
             running.set(false)
             runCatching { worker.join(2_000L) }
+                .onFailure { Log.w(TAG, "MODEL_TEST memory sampler join failed", it) }
             sample()
             return MemoryReading(baselinePssKb, peakPssKb, peakNativeHeapBytes)
         }

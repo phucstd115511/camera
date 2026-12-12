@@ -249,6 +249,19 @@ public:
                      " result=" + std::to_string(loadParamResult);
             return -1;
         }
+        std::ifstream binFile(binPath, std::ios::binary | std::ios::ate);
+        if (!binFile.is_open()) {
+            error_ = "could not open NCNN bin file: " + binPath;
+            SR_LOGE("%s", error_.c_str());
+            return -1;
+        }
+        const std::streamoff binSize = binFile.tellg();
+        binFile.close();
+        if (binSize <= 0) {
+            error_ = "empty NCNN bin file: " + binPath;
+            SR_LOGE("%s", error_.c_str());
+            return -1;
+        }
         const int loadModelResult = net_.load_model(binPath.c_str());
         SR_LOGI("load_model path=%s result=%d", binPath.c_str(), loadModelResult);
         if (loadModelResult != 0) {

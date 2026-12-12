@@ -62,7 +62,6 @@ import com.magiccam.util.exifRotationDegrees
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
-import java.security.MessageDigest
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -87,8 +86,7 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 private const val TAG = "MagicCam/CameraX"
-private const val REGISTRY_TAG = "MAGICCAM_REG"
-private const val SR_TAG = "MAGICCAM_SR"
+private const val SR_TAG = SuperResModelRegistry.SR_LOG_TAG
 // Explicit, default-off diagnostics switch. Enable only in a debug build when collecting SR artifacts.
 private const val DEBUG_SR = false
 private const val FLASH_OFF = 0
@@ -1842,6 +1840,20 @@ open class CameraEngine(appContext: Context?) {
         val fallbackReason: String? = null
     )
 
+    private val srLogSink = object : SuperResLogSink {
+        override fun info(tag: String, message: String) {
+            Log.i(tag, message)
+        }
+
+        override fun warn(tag: String, message: String, error: Throwable?) {
+            if (error != null) Log.w(tag, message, error) else Log.w(tag, message)
+        }
+
+        override fun error(tag: String, message: String, error: Throwable?) {
+            if (error != null) Log.e(tag, message, error) else Log.e(tag, message)
+        }
+    }
+
     /** Returns null when an NCNN engine is ready, otherwise a diagnostic reason. */
     private suspend fun ensureSuperResInitialized(): String? {
         val ctx = context ?: run {
@@ -1850,310 +1862,55 @@ open class CameraEngine(appContext: Context?) {
             return reason
         }
         return withContext(Dispatchers.IO) {
-            if (!SuperResModelRegistry.registryEnabled) {
-                val reason = "SR model registry is disabled"
-                Log.w(REGISTRY_TAG, "model resolution skipped reason=$reason")
-                return@withContext reason
-            }
             val model = SuperResModelRegistry.defaultModel
-            if (model.verificationStatus != SuperResModelStatus.VERIFIED) {
-                val reason = model.rejectionReason
-                    ?: "model ${model.id} status=${model.verificationStatus.name}"
-                Log.e(REGISTRY_TAG, "model unavailable id=${model.id} status=${model.verificationStatus.name} reason=$reason")
-                return@withContext reason
-            }
-            if (srInitialized) {
-                Log.i(SR_TAG, "ensureSuperResInitialized: ok=true model=${model.id} backend=already-initialized")
-                return@withContext null
-            }
             if (!NativeBridge.isLoaded()) {
                 val reason = "Native library/pipeline is not loaded"
                 Log.e(SR_TAG, "ensureSuperResInitialized: ok=false model=${model.id} reason=$reason")
                 return@withContext reason
             }
-            val modelRoot = File(ctx.cacheDir, "magiccam_sr")
-            val modelDir = File(modelRoot, model.id)
-            if (!modelDir.isDirectory && !modelDir.mkdirs()) {
-                val reason = "Could not create model cache directory ${modelDir.absolutePath}"
-                Log.e(SR_TAG, "ensureSuperResInitialized: ok=false model=${model.id} reason=$reason")
-                return@withContext reason
-            }
-
-            Log.i(
-                REGISTRY_TAG,
-                "model selected id=${model.id} status=${model.verificationStatus.name} " +
-                    "tier=${model.tier.name} scale=${model.scale} " +
-                    "recommendedTileSize=${model.recommendedTileSize} " +
-                    "channels=${model.inputChannels}->${model.outputChannels} " +
-                    "normalization=${model.inputNormalization} source=${model.source} " +
-                    "license=${model.license}"
-            )
-            val paramFile = File(modelDir, model.paramFile)
-            val binFile = File(modelDir, model.binFile)
+            val modelRoot = File(ctx.cacheDir, model.assetDirectory)
             val initStartNs = System.nanoTime()
-            try {
-                val (paramBytes, paramSha) = copyAssetToFile(
-                    assetPath = model.paramAssetPath,
-                    dest = paramFile,
-                    expectedSizeHintBytes = model.paramSizeHintBytes,
-                    expectedSha256 = model.paramSha256,
-                    expectedMagic = model.paramMagic
-                )
-                val (binBytes, binSha) = copyAssetToFile(
-                    assetPath = model.binAssetPath,
-                    dest = binFile,
-                    expectedSizeHintBytes = model.binSizeHintBytes,
-                    expectedSha256 = model.binSha256
-                )
+            val result = SuperResModelLoader.prepareAndInitialize(
+                cacheRoot = modelRoot,
+                openAsset = { assetPath -> ctx.assets.open(assetPath) },
+                initNative = { descriptor, modelDir, useGpu ->
+                    val ok = NativeBridge.initSuperRes(
+                        modelDir = modelDir.absolutePath,
+                        paramName = descriptor.paramFile,
+                        binName = descriptor.binFile,
+                        inputBlobName = descriptor.inputBlob,
+                        outputBlobName = descriptor.outputBlob,
+                        scale = descriptor.scale,
+                        tileSize = descriptor.tileSize,
+                        overlap = descriptor.overlap,
+                        numThreads = descriptor.numThreads,
+                        useGpu = useGpu,
+                        maxOutputPixels = descriptor.maxOutputPixels,
+                        claheClip = descriptor.claheClip,
+                        claheGrid = descriptor.claheGrid,
+                        sharpenAmount = descriptor.sharpenAmount
+                    )
+                    val detail = if (ok) null else NativeBridge.lastSuperResError()
+                    ok to detail
+                },
+                logSink = srLogSink,
+                modelId = model.id,
+                isAlreadyInitialized = srInitialized
+            )
+            srInitialized = result.ok
+            if (result.ok) {
                 Log.i(
                     SR_TAG,
-                    "model assets ready id=${model.id} " +
-                        "param=${model.paramFile}[expectedSizeBytes=${model.paramSizeHintBytes} " +
-                        "actualSizeBytes=$paramBytes expectedSha256=${model.paramSha256} " +
-                        "actualSha256=$paramSha magic=${model.paramMagic}]; " +
-                        "bin=${model.binFile}[expectedSizeBytes=${model.binSizeHintBytes} " +
-                        "actualSizeBytes=$binBytes expectedSha256=${model.binSha256} actualSha256=$binSha]"
+                    "ensureSuperResInitialized: ok=true model=${result.model.id} backend=${result.backend} " +
+                        "scale=${result.model.scale} tile=${result.model.tileSize} overlap=${result.model.overlap} " +
+                        "elapsedMs=${(System.nanoTime() - initStartNs) / 1_000_000L}"
                 )
-
-                fun initialize(useGpu: Boolean): Boolean = NativeBridge.initSuperRes(
-                    modelDir = modelDir.absolutePath,
-                    paramName = model.paramFile,
-                    binName = model.binFile,
-                    inputBlobName = model.inputBlob,
-                    outputBlobName = model.outputBlob,
-                    scale = model.scale,
-                    tileSize = model.tileSize,
-                    overlap = model.overlap,
-                    numThreads = model.numThreads,
-                    useGpu = useGpu,
-                    maxOutputPixels = model.maxOutputPixels,
-                    claheClip = model.claheClip,
-                    claheGrid = model.claheGrid,
-                    sharpenAmount = model.sharpenAmount
-                )
-
-                if (initialize(model.useGpu)) {
-                    srInitialized = true
-                    Log.i(
-                        REGISTRY_TAG,
-                        "model verified id=${model.id} status=${model.verificationStatus.name} " +
-                            "selfTest=passed param=${model.paramAssetPath} bin=${model.binAssetPath}"
-                    )
-                    val requestedBackend = if (model.useGpu) "vulkan-requested" else "cpu"
-                    Log.i(
-                        SR_TAG,
-                        "ensureSuperResInitialized: ok=true model=${model.id} backend=$requestedBackend " +
-                            "selfTest=64x64->${64 * model.scale}x${64 * model.scale} passed " +
-                            "scale=${model.scale} tile=${model.tileSize} overlap=${model.overlap} " +
-                            "elapsedMs=${(System.nanoTime() - initStartNs) / 1_000_000L}"
-                    )
-                    null
-                } else {
-                    val primaryFailure = NativeBridge.lastSuperResError()
-                        ?: "${if (model.useGpu) "Vulkan" else "CPU"}-requested NCNN initialization failed without details"
-                    if (model.useGpu) {
-                        Log.w(SR_TAG, "Vulkan init failed: $primaryFailure; retrying NCNN initialization on CPU")
-                    }
-                    if (model.useGpu && initialize(useGpu = false)) {
-                        srInitialized = true
-                        Log.i(
-                            REGISTRY_TAG,
-                            "model verified id=${model.id} status=${model.verificationStatus.name} " +
-                                "selfTest=passed backend=cpu-fallback"
-                        )
-                        Log.w(
-                            SR_TAG,
-                            "ensureSuperResInitialized: ok=true model=${model.id} backend=cpu fallbackFrom=vulkan " +
-                                "selfTest=64x64->${64 * model.scale}x${64 * model.scale} passed; " +
-                                "scale=${model.scale} tile=${model.tileSize} overlap=${model.overlap} " +
-                                "elapsedMs=${(System.nanoTime() - initStartNs) / 1_000_000L}"
-                        )
-                        null
-                    } else {
-                        srInitialized = false
-                        val reason = if (model.useGpu) {
-                            val cpuFailure = NativeBridge.lastSuperResError()
-                                ?: "CPU NCNN initialization failed without details"
-                            "Vulkan initialization failed: $primaryFailure; CPU initialization failed: $cpuFailure"
-                        } else {
-                            "CPU initialization failed: $primaryFailure"
-                        }
-                        val rejected = SuperResModelRegistry.reject(model.id, reason)
-                        Log.e(
-                            REGISTRY_TAG,
-                            "model rejected id=${rejected.id} status=${rejected.verificationStatus.name} " +
-                                "reason=${rejected.rejectionReason}"
-                        )
-                        Log.e(SR_TAG, "ensureSuperResInitialized: ok=false model=${model.id} reason=$reason")
-                        reason
-                    }
-                }
-            } catch (error: CancellationException) {
-                throw error
-            } catch (error: UnsatisfiedLinkError) {
-                srInitialized = false
-                val reason = "Native SR entry point unavailable: ${error.message ?: "link error"}"
-                Log.e(SR_TAG, "ensureSuperResInitialized: ok=false reason=$reason", error)
-                reason
-            } catch (error: Exception) {
-                srInitialized = false
-                val reason = "Model asset copy/verification or NCNN initialization failed: " +
-                    (error.message ?: error.javaClass.simpleName)
-                val rejected = SuperResModelRegistry.reject(model.id, reason)
-                Log.e(
-                    REGISTRY_TAG,
-                    "model rejected id=${rejected.id} status=${rejected.verificationStatus.name} " +
-                        "reason=${rejected.rejectionReason}",
-                    error
-                )
-                Log.e(SR_TAG, "ensureSuperResInitialized: ok=false reason=$reason", error)
-                reason
-            } catch (error: Throwable) {
-                srInitialized = false
-                val reason = "Model initialization failed with ${error.javaClass.simpleName}: " +
-                    (error.message ?: "no detail")
-                val rejected = SuperResModelRegistry.reject(model.id, reason)
-                Log.e(
-                    REGISTRY_TAG,
-                    "model rejected id=${rejected.id} status=${rejected.verificationStatus.name} " +
-                        "reason=${rejected.rejectionReason}",
-                    error
-                )
-                Log.e(SR_TAG, "ensureSuperResInitialized: ok=false reason=$reason", error)
+                null
+            } else {
+                val reason = result.errorReason ?: "SR initialization failed without details"
+                Log.e(SR_TAG, "ensureSuperResInitialized: ok=false model=${result.model.id} reason=$reason")
                 reason
             }
-        }
-    }
-
-    private fun copyAssetToFile(
-        assetPath: String,
-        dest: File,
-        expectedSizeHintBytes: Long,
-        expectedSha256: String,
-        expectedMagic: String? = null,
-        requireNonEmpty: Boolean = true
-    ): Pair<Long, String> {
-        val ctx = context ?: throw IllegalStateException("No application context")
-        val temp = File(dest.parentFile, "${dest.name}.tmp")
-
-        for (attempt in 1..2) {
-            var copiedBytes = 0L
-            var cachedBytes = -1L
-            var actualSha256 = "unavailable"
-            var cachedSha256 = "unavailable"
-            var actualMagic = if (expectedMagic == null) "n/a" else "unavailable"
-            try {
-                if (temp.exists()) temp.delete()
-                val digest = MessageDigest.getInstance("SHA-256")
-                ctx.assets.open(assetPath).use { input ->
-                    FileOutputStream(temp).use { output ->
-                        val buffer = ByteArray(32 * 1024)
-                        while (true) {
-                            val read = input.read(buffer)
-                            if (read < 0) break
-                            if (read == 0) continue
-                            output.write(buffer, 0, read)
-                            digest.update(buffer, 0, read)
-                            copiedBytes += read
-                        }
-                    }
-                }
-                actualSha256 = digest.digest().joinToString(separator = "") { byte ->
-                    "%02x".format(byte.toInt() and 0xff)
-                }
-                if (expectedMagic != null) {
-                    actualMagic = temp.bufferedReader(Charsets.US_ASCII).use {
-                        it.readLine()?.trim().orEmpty()
-                    }
-                }
-
-                val sizeMatches = copiedBytes == expectedSizeHintBytes
-                val hashMatches = actualSha256.equals(expectedSha256, ignoreCase = true)
-                check(!requireNonEmpty || copiedBytes > 0L) {
-                    "empty model asset: $assetPath"
-                }
-                check(sizeMatches) {
-                    "model asset size mismatch asset=$assetPath " +
-                        "expected=$expectedSizeHintBytes actual=$copiedBytes"
-                }
-                check(hashMatches) {
-                    "model asset SHA-256 mismatch asset=$assetPath " +
-                        "expected=$expectedSha256 actual=$actualSha256"
-                }
-                check(expectedMagic == null || actualMagic == expectedMagic) {
-                    "NCNN param magic mismatch asset=$assetPath " +
-                        "expected=$expectedMagic actual=$actualMagic"
-                }
-
-                // Never reuse an older cached asset. Replace it with the bytes
-                // just copied from the APK, then verify the cache copy itself.
-                if (dest.exists() && !dest.delete()) {
-                    throw IllegalStateException("Could not remove stale cached model file ${dest.absolutePath}")
-                }
-                if (!temp.renameTo(dest)) {
-                    temp.copyTo(dest, overwrite = true)
-                    check(temp.delete()) { "Could not remove temporary model file ${temp.absolutePath}" }
-                }
-                cachedBytes = if (dest.isFile) dest.length() else -1L
-                cachedSha256 = if (dest.isFile) sha256File(dest) else "missing"
-                if (cachedBytes != copiedBytes || cachedSha256 != actualSha256) {
-                    val detail = "cache copy mismatch"
-                    Log.e(
-                        SR_TAG,
-                        "model cache copy mismatch asset=$assetPath attempt=$attempt/2 " +
-                            "expectedSizeBytes=$copiedBytes actualSizeBytes=$cachedBytes " +
-                            "expectedSha256=$actualSha256 actualSha256=$cachedSha256 " +
-                            "referenceSizeBytes=$expectedSizeHintBytes referenceSha256=$expectedSha256"
-                    )
-                    if (dest.exists() && !dest.delete()) {
-                        throw IllegalStateException("Could not delete corrupt cached model file ${dest.absolutePath}")
-                    }
-                    temp.delete()
-                    if (attempt == 1) continue
-                    throw IllegalStateException("$detail for ${dest.name}")
-                }
-
-                Log.i(
-                    SR_TAG,
-                    "model asset copied asset=$assetPath path=${dest.absolutePath} attempt=$attempt/2 " +
-                        "expectedSizeBytes=$expectedSizeHintBytes actualSizeBytes=$copiedBytes " +
-                        "expectedSha256=$expectedSha256 actualSha256=$actualSha256 " +
-                        "expectedMagic=${expectedMagic ?: "n/a"} actualMagic=$actualMagic"
-                )
-                return copiedBytes to actualSha256
-            } catch (error: Exception) {
-                temp.delete()
-                if (dest.exists() && !dest.delete()) {
-                    Log.e(SR_TAG, "Could not remove cached model after copy failure: ${dest.absolutePath}")
-                }
-                Log.e(
-                    SR_TAG,
-                    "model asset copy failed asset=$assetPath attempt=$attempt/2 " +
-                        "expectedSizeBytes=$expectedSizeHintBytes actualSizeBytes=$copiedBytes " +
-                        "cachedSizeBytes=$cachedBytes expectedSha256=$expectedSha256 " +
-                        "actualSha256=$actualSha256 cachedSha256=$cachedSha256 " +
-                        "expectedMagic=${expectedMagic ?: "n/a"} actualMagic=$actualMagic " +
-                        "reason=${error.message ?: error.javaClass.simpleName}",
-                    error
-                )
-                throw error
-            }
-        }
-        throw IllegalStateException("Unable to copy model asset ${dest.name}")
-    }
-
-    private fun sha256File(file: File): String {
-        val digest = MessageDigest.getInstance("SHA-256")
-        file.inputStream().use { input ->
-            val buffer = ByteArray(32 * 1024)
-            while (true) {
-                val read = input.read(buffer)
-                if (read < 0) break
-                if (read > 0) digest.update(buffer, 0, read)
-            }
-        }
-        return digest.digest().joinToString(separator = "") { byte ->
-            "%02x".format(byte.toInt() and 0xff)
         }
     }
 
@@ -2381,12 +2138,16 @@ open class CameraEngine(appContext: Context?) {
 
         if (!SuperResModelRegistry.registryEnabled) {
             val reason = "SR model registry is disabled"
-            Log.w(REGISTRY_TAG, "SR capture skipped reason=$reason")
+            Log.w(SR_TAG, "SR capture skipped reason=$reason")
             return failed(reason)
         }
-        if (model.verificationStatus != SuperResModelStatus.VERIFIED) {
-            val reason = model.rejectionReason
-                ?: "model ${model.id} status=${model.verificationStatus.name}"
+        if (model.status != SuperResModelStatus.VERIFIED) {
+            val reason = model.rejectReason
+                ?: "model ${model.id} status=${model.status.name}"
+            Log.e(
+                SR_TAG,
+                "SR capture unavailable model=${model.id} status=${model.status.name} reason=$reason"
+            )
             return failed(reason)
         }
         if (!NativeBridge.isLoaded()) {
