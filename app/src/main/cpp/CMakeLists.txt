@@ -88,7 +88,17 @@ if(ANDROID)
 
     if(_ncnn_root AND EXISTS "${_ncnn_header}" AND _ncnn_package_configs)
         find_package(ncnn REQUIRED NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
+        # The NCNN package exports <ABI>/include/ncnn as its include dir and
+        # -fno-exceptions as an interface option. Our sources include
+        # <ncnn/...> and use try/catch (OpenCV pipelines), so point the
+        # include at the parent dir and drop -fno-exceptions propagation.
+        set_target_properties(ncnn PROPERTIES
+            INTERFACE_INCLUDE_DIRECTORIES "${_ncnn_abi_dir}/include"
+            INTERFACE_COMPILE_OPTIONS "-fno-rtti")
         target_link_libraries(zoomforge_native ncnn)
+        # Bundled glslang objects reference std::__ndk1::__hash_memory, which
+        # NDK r27 libc++ no longer provides. Supply a local definition.
+        target_sources(zoomforge_native PRIVATE hash_memory_shim.cpp)
         if(DEFINED NCNN_VERSION AND NOT "${NCNN_VERSION}" STREQUAL "")
             set(_ncnn_version "${NCNN_VERSION}")
         elseif(DEFINED ncnn_VERSION AND NOT "${ncnn_VERSION}" STREQUAL "")
