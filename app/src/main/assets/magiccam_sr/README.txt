@@ -15,13 +15,13 @@ and the `.bin` weights are unchanged. The `.param` is LF-terminated and starts
 with NCNN magic `7767517`. Its 74 LF terminators mean a CRLF checkout would
 add exactly 74 bytes (6,413 total), without changing graph tokens. Root
 `.gitattributes` marks both model extensions as binary, preventing that
-checkout-time conversion. Reference size and SHA-256 values are enforced as
-asset identity checks. A missing, mismatched, wrong-magic, or failed native
-load/self-test marks the registry entry REJECTED with a reason and keeps the
-ordinary ImageCapture fallback. Runtime acceptance requires magic `7767517`,
-nonempty `.bin` weights, NCNN `load_param` and `load_model` success, and a 64x64
-self-test whose output is exactly `64 * scale` in both dimensions. A cache copy
-that does not match the just-copied APK asset is deleted and recopied.
+checkout-time conversion. The reference size and SHA-256 above are
+informational provenance only and are not hardcoded or enforced at runtime.
+A missing, empty, wrong-magic, or failed native load/self-test marks the
+registry entry REJECTED with a reason and keeps the ordinary ImageCapture
+fallback. Runtime acceptance requires nonempty `.param` and `.bin` payloads,
+magic `7767517`, NCNN `load_param` and `load_model` success, and a 64x64
+self-test whose output is exactly `64 * scale` in both dimensions.
 The Kotlin camera engine copies this pair afresh to
 `cacheDir/magiccam_sr/<model-id>/` and passes the descriptor filenames to
 NativeBridge. Configuration: scale 4,
