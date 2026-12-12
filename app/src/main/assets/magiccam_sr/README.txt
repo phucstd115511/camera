@@ -15,13 +15,16 @@ and the `.bin` weights are unchanged. The `.param` is LF-terminated and starts
 with NCNN magic `7767517`. Its 74 LF terminators mean a CRLF checkout would
 add exactly 74 bytes (6,413 total), without changing graph tokens. Root
 `.gitattributes` marks both model extensions as binary, preventing that
-checkout-time conversion. Reference size and SHA-256 values are diagnostics
-only and never gate AI. Runtime acceptance requires magic `7767517`, nonempty
-`.bin` weights, NCNN `load_param` and `load_model` success, and a 64x64 self-test
-whose output is exactly `64 * scale` in both dimensions. A cache copy that does
-not match the just-copied APK asset is deleted and recopied.
-The Kotlin camera engine copies this pair afresh to cacheDir/magiccam_sr/ and passes
-the matching filenames to NativeBridge. Configuration: scale 4,
+checkout-time conversion. Reference size and SHA-256 values are enforced as
+asset identity checks. A missing, mismatched, wrong-magic, or failed native
+load/self-test marks the registry entry REJECTED with a reason and keeps the
+ordinary ImageCapture fallback. Runtime acceptance requires magic `7767517`,
+nonempty `.bin` weights, NCNN `load_param` and `load_model` success, and a 64x64
+self-test whose output is exactly `64 * scale` in both dimensions. A cache copy
+that does not match the just-copied APK asset is deleted and recopied.
+The Kotlin camera engine copies this pair afresh to
+`cacheDir/magiccam_sr/<model-id>/` and passes the descriptor filenames to
+NativeBridge. Configuration: scale 4,
 input tile 256, overlap 32, 4 CPU threads, Vulkan requested, CLAHE clip 2.0
 (grid 8), sharpen 0.35. Inference validates that the model actually emits 4x.
 
@@ -42,8 +45,8 @@ Keep both license notices in this directory when redistributing:
 
 NCNN must still be enabled in the Android native build (see ncnn.dir in
 local.properties). If NCNN is unavailable or model initialization/inference
-fails, capture continues with the Phase 2 burst-merged image; the app does
-not fabricate SR output.
+fails, the original ImageCapture still remains available for saving; the app
+does not fabricate SR output.
 
 Independent source verification (2026-12-10): GitHub Contents API metadata at
 the pinned commit reports upstream blob SHA ce1d3f8a3b5e89526825d6d9da7e3f65d4be7fda

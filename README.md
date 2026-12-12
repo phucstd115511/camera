@@ -55,7 +55,9 @@ app/
     │   │   ├── MainActivity.kt              # CameraX viewfinder and Compose HUD
     │   │   ├── ZoomForgeApp.kt               # loads the JNI library
     │   │   ├── camera/CameraEngine.kt        # CameraX capture and pipeline orchestration
-    │   │   ├── camera/SuperResModelSpec.kt    # Bundled NCNN model/runtime contract
+    │   │   ├── camera/SuperResModelRegistry.kt # Verified model descriptors and default selection
+    │   │   ├── camera/SuperResModelSpec.kt    # Default-model compatibility facade and debug switch
+    │   │   ├── camera/ModelTestHarness.kt     # One-shot registry-driven synthetic benchmark
     │   │   ├── domain/Models.kt              # UI state and parcelable capture result
     │   │   ├── native/NativeBridge.kt        # Kotlin/JNI contract
     │   │   ├── review/ReviewActivity.kt      # comparison, save/share, memory-bounded decode
@@ -64,9 +66,26 @@ app/
     │   └── res/                              # manifest resources, theme, FileProvider paths
     └── test/java/com/magiccam/
         ├── camera/SuperResAssetContractTest.kt # model hashes, graph and licenses
+        ├── camera/SuperResModelRegistryTest.kt # registry/default model contract
         ├── native/NativeBridgeTest.kt        # unloaded-JNI contract tests
         └── ui/CameraViewModelTest.kt         # view-model state and delegation tests
 ```
+
+## Packaged SR model registry
+
+`SuperResModelRegistry` is the source of truth for verified, packaged model
+metadata and the default inference model. Its descriptor records asset paths,
+scale/tile recommendation, 3-channel RGB normalization, license/provenance,
+verification status, and a baseline tier. The initial registry intentionally
+contains only `realesr-general-x4v3`; it adds no new weights and exposes no
+model-selection UI. The `registryEnabled` feature flag defaults to `true`; the
+debug benchmark iterates verified entries and separates each model's cache and
+output files. Missing, size/hash-mismatched, or wrong-magic
+assets and failed native initialization/self-test mark that entry `REJECTED`
+with a reason; capture then uses the existing non-SR fallback. Add another entry
+only after its real NCNN pair, license/provenance, graph blobs, scale, and asset
+references are verified. `SuperResModelSpec` remains a default-model
+compatibility facade for existing call sites.
 
 ## Build prerequisites
 
@@ -85,10 +104,12 @@ app/
   using the original or burst-merged photo without AI. The current Gradle ABI
   filter is temporarily limited to `arm64-v8a` for the supplied NCNN package.
 - The real `realesr-general-x4v3.param` / `.bin` pair is bundled under
-  `app/src/main/assets/magiccam_sr/` and copied afresh to `cacheDir/magiccam_sr/`
-  before JNI initialization. Reference size and SHA-256 values are warning-only
-  diagnostics; they do not gate AI. Runtime acceptance requires `.param` magic
-  `7767517`, nonempty weights, successful NCNN `load_param` and `load_model`,
+  `app/src/main/assets/magiccam_sr/` and copied to the model-isolated cache
+  directory `cacheDir/magiccam_sr/<model-id>/` before JNI initialization.
+  Reference size and SHA-256 values are enforced during asset copy; a mismatch
+  marks the registry entry `REJECTED` and preserves the normal-photo fallback.
+  Runtime acceptance requires `.param` magic `7767517`, nonempty weights,
+  successful NCNN `load_param` and `load_model`,
   and a 64×64 inference self-test whose output is `64 * scale` pixels square.
   Cache-copy corruption is deleted and recopied. No model download is needed.
   Model contract: NCNN input `data`, output `output`, scale 4, tile 256,

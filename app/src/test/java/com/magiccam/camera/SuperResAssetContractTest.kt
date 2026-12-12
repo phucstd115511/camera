@@ -10,19 +10,17 @@ import java.security.MessageDigest
 
 @RunWith(RobolectricTestRunner::class)
 class SuperResAssetContractTest {
-    // Strict repository-asset contract only: runtime uses these sizes/hashes
-    // as diagnostics and accepts models through magic/load/self-test instead.
+    // Repository asset identity and graph contract; runtime also enforces the
+    // descriptor's size/hash/magic before accepting the NCNN load/self-test.
     @Test
     fun bundledX4v3Pair_hasExpectedSizeChecksumAndGraph() {
         val assets = RuntimeEnvironment.getApplication().assets
-        val param = assets.open("magiccam_sr/${SuperResModelSpec.PARAM_FILE}")
-            .use { it.readBytes() }
-        val bin = assets.open("magiccam_sr/${SuperResModelSpec.BIN_FILE}")
-            .use { it.readBytes() }
-        val realEsrganLicense = assets.open("magiccam_sr/LICENSE-Real-ESRGAN.txt")
+        val model = SuperResModelRegistry.defaultModel
+        val param = assets.open(model.paramAssetPath).use { it.readBytes() }
+        val bin = assets.open(model.binAssetPath).use { it.readBytes() }
+        val realEsrganLicense = assets.open(model.licenseAssetPaths[0])
             .bufferedReader().use { it.readText() }
-        val releaseBundleLicense = assets
-            .open("magiccam_sr/LICENSE-realesrgan-ncnn-vulkan-MIT.txt")
+        val releaseBundleLicense = assets.open(model.licenseAssetPaths[1])
             .bufferedReader().use { it.readText() }
 
         assertBundledAssetMatchesReference(

@@ -1,6 +1,7 @@
 package com.magiccam.native
 
 import com.google.common.truth.Truth.assertThat
+import com.magiccam.camera.SuperResModelRegistry
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -47,22 +48,23 @@ class NativeBridgeContractTest {
     @Test
     fun initSuperRes_returnsFalse_whenNotLoaded() {
         resetForTest()
+        val model = SuperResModelRegistry.defaultModel
         assertThat(
             NativeBridge.initSuperRes(
-                modelDir = "/cache/magiccam_sr",
-                paramName = "realesr-general-x4v3.param",
-                binName = "realesr-general-x4v3.bin",
-                inputBlobName = "data",
-                outputBlobName = "output",
-                scale = 4,
-                tileSize = 256,
-                overlap = 32,
-                numThreads = 4,
-                useGpu = true,
-                maxOutputPixels = 36_000_000L,
-                claheClip = 2.0f,
-                claheGrid = 8,
-                sharpenAmount = 0.35f
+                modelDir = "/cache/magiccam_sr/${model.id}",
+                paramName = model.paramFile,
+                binName = model.binFile,
+                inputBlobName = model.inputBlob,
+                outputBlobName = model.outputBlob,
+                scale = model.scale,
+                tileSize = model.tileSize,
+                overlap = model.overlap,
+                numThreads = model.numThreads,
+                useGpu = model.useGpu,
+                maxOutputPixels = model.maxOutputPixels,
+                claheClip = model.claheClip,
+                claheGrid = model.claheGrid,
+                sharpenAmount = model.sharpenAmount
             )
         ).isFalse()
     }
