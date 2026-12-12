@@ -75,6 +75,16 @@ long long fileSizeOrMinusOne(const std::string& path) {
     return static_cast<long long>(info.st_size);
 }
 
+struct CellSharpnessSample {
+    int x = 0;
+    int y = 0;
+    int width = 0;
+    int height = 0;
+    double srVariance = -1.0;
+    double bicubicVariance = -1.0;
+    double ratio = -1.0;
+};
+
 struct SrDebugStats {
     bool cropped = false;
     cv::Rect crop;
@@ -83,12 +93,32 @@ struct SrDebugStats {
     double medianRatio = -1.0;
     double p90Ratio = -1.0;
     double belowThresholdPercent = -1.0;
+    std::vector<CellSharpnessSample> cellRatios;
+    double flatRegionNoiseMad = -1.0;
+    size_t flatRegionCellCount = 0;
+    size_t flatRegionPixelCount = 0;
+    size_t flatRegionSampleCount = 0;
+    double flatRegionStdDevThreshold = 5.0;
+    double edgeHaloProxyMeanAbsLuma = -1.0;
+    double edgeHaloProxyMedianAbsLuma = -1.0;
+    double edgeHaloProxyP95AbsLuma = -1.0;
+    double edgeHaloOvershootMeanLuma = -1.0;
+    double edgeHaloOvershootMedianLuma = -1.0;
+    double edgeHaloOvershootP95Luma = -1.0;
+    double edgeHaloOvershootMaxLuma = -1.0;
+    int edgeHaloBandRadiusPx = 8;
+    int edgeHaloEndpointOffsetPx = 12;
+    size_t edgeHaloProfileCount = 0;
+    size_t edgeCount = 0;
+    size_t edgeBandPixelCount = 0;
+    size_t edgeBandSampleCount = 0;
     double boundaryVariance = -1.0;
     double insideTileVariance = -1.0;
     double boundaryToInsideRatio = -1.0;
     double boundaryDeltaPercent = -1.0;
     size_t boundaryPixels = 0;
     size_t insidePixels = 0;
+    bool cellRatiosCsvSaved = false;
 };
 
 bool safeWriteDebugPng(const std::string& path, const cv::Mat& image,
@@ -179,6 +209,7 @@ struct CellSharpnessStats {
     double medianRatio = -1.0;
     double p90Ratio = -1.0;
     double belowThresholdPercent = -1.0;
+    std::vector<CellSharpnessSample> cellRatios;
 };
 
 CellSharpnessStats analyzeCellSharpness(const cv::Mat& raw,
@@ -219,6 +250,9 @@ CellSharpnessStats analyzeCellSharpness(const cv::Mat& raw,
                 : (rawVariance > kVarianceEpsilon ? 1'000'000.0 : 1.0);
             if (!std::isfinite(ratio)) continue;
             ratios.push_back(ratio);
+            result.cellRatios.push_back(CellSharpnessSample{
+                x, y, cell.width, cell.height, rawVariance, bicubicVariance, ratio
+            });
             if (ratio < 1.2) ++belowThreshold;
         }
     }
@@ -235,6 +269,263 @@ CellSharpnessStats analyzeCellSharpness(const cv::Mat& raw,
     result.p90Ratio = quantile(0.90);
     result.belowThresholdPercent =
         100.0 * static_cast<double>(belowThreshold) / ratios.size();
+    return result;
+}
+
+template <typename Value>
+double medianOfValues(std::vector<Value>& values) {
+    if (values.empty()) return -1.0;
+    const size_t middle = values.size() / 2;
+    auto middleIt = values.begin() + static_cast<std::ptrdiff_t>(middle);
+    std::nth_element(values.begin(), middleIt, values.end());
+    const double upper = static_cast<double>(*middleIt);
+    if ((values.size() & 1U) != 0U) return upper;
+    const double lower = static_cast<double>(
+        *std::max_element(values.begin(), middleIt));
+    return (lower + upper) * 0.5;
+}
+
+struct FlatRegionNoiseStats {
+    double mad = -1.0;
+    size_t flatCellCount = 0;
+    size_t flatPixelCount = 0;
+    size_t sampleCount = 0;
+};
+
+FlatRegionNoiseStats analyzeFlatRegionNoiseMad(const cv::Mat& raw,
+                                                const cv::Mat& bicubic) {
+    FlatRegionNoiseStats result;
+    if (raw.empty() || bicubic.empty() || raw.size() != bicubic.size() ||
+        raw.type() != CV_8UC3 || bicubic.type() != CV_8UC3) return result;
+
+    cv::Mat rawYCrCb;
+    cv::Mat bicubicYCrCb;
+    cv::Mat rawY;
+    cv::Mat bicubicY;
+    cv::cvtColor(raw, rawYCrCb, cv::COLOR_BGR2YCrCb);
+    cv::cvtColor(bicubic, bicubicYCrCb, cv::COLOR_BGR2YCrCb);
+    cv::extractChannel(rawYCrCb, rawY, 0);
+    cv::extractChannel(bicubicYCrCb, bicubicY, 0);
+    cv::Mat localMedian;
+    cv::medianBlur(rawY, localMedian, 3);
+
+    constexpr int kCellSize = 64;
+    constexpr double kFlatStdDevThreshold = 5.0;
+    constexpr size_t kMaximumSamples = 262'144;
+    std::vector<cv::Rect> flatCells;
+    for (int y = 0; y < bicubicY.rows; y += kCellSize) {
+        for (int x = 0; x < bicubicY.cols; x += kCellSize) {
+            const cv::Rect cell(x, y, std::min(kCellSize, bicubicY.cols - x),
+                                std::min(kCellSize, bicubicY.rows - y));
+            if (cell.width < 8 || cell.height < 8) continue;
+            cv::Scalar mean;
+            cv::Scalar deviation;
+            cv::meanStdDev(bicubicY(cell), mean, deviation);
+            if (std::isfinite(deviation[0]) &&
+                deviation[0] <= kFlatStdDevThreshold) {
+                flatCells.push_back(cell);
+                result.flatPixelCount += static_cast<size_t>(cell.area());
+            }
+        }
+    }
+    result.flatCellCount = flatCells.size();
+    if (flatCells.empty() || result.flatPixelCount == 0) return result;
+
+    const size_t sampleStride = std::max<size_t>(
+        1, (result.flatPixelCount + kMaximumSamples - 1) / kMaximumSamples);
+    std::vector<std::int16_t> residuals;
+    residuals.reserve(std::min(result.flatPixelCount, kMaximumSamples));
+    size_t eligiblePixel = 0;
+    for (const cv::Rect& cell : flatCells) {
+        for (int y = cell.y; y < cell.y + cell.height; ++y) {
+            const std::uint8_t* rawRow = rawY.ptr<std::uint8_t>(y);
+            const std::uint8_t* medianRow = localMedian.ptr<std::uint8_t>(y);
+            for (int x = cell.x; x < cell.x + cell.width; ++x, ++eligiblePixel) {
+                if (eligiblePixel % sampleStride != 0) continue;
+                residuals.push_back(static_cast<std::int16_t>(rawRow[x]) -
+                                    static_cast<std::int16_t>(medianRow[x]));
+            }
+        }
+    }
+    result.sampleCount = residuals.size();
+    if (residuals.empty()) return result;
+
+    const double residualMedian = medianOfValues(residuals);
+    std::vector<std::uint16_t> absoluteDeviations;
+    absoluteDeviations.reserve(residuals.size());
+    for (const std::int16_t residual : residuals) {
+        absoluteDeviations.push_back(static_cast<std::uint16_t>(std::lround(
+            std::abs(static_cast<double>(residual) - residualMedian))));
+    }
+    result.mad = medianOfValues(absoluteDeviations);
+    return result;
+}
+
+struct EdgeHaloStats {
+    double meanAbsLuma = -1.0;
+    double medianAbsLuma = -1.0;
+    double p95AbsLuma = -1.0;
+    double meanOvershootLuma = -1.0;
+    double medianOvershootLuma = -1.0;
+    double p95OvershootLuma = -1.0;
+    double maxOvershootLuma = -1.0;
+    size_t edgeCount = 0;
+    size_t edgeBandPixelCount = 0;
+    size_t sampleCount = 0;
+    size_t edgeProfileCount = 0;
+};
+
+EdgeHaloStats analyzeEdgeHalo(const cv::Mat& raw,
+                              const cv::Mat& bicubic) {
+    EdgeHaloStats result;
+    if (raw.empty() || bicubic.empty() || raw.size() != bicubic.size() ||
+        raw.type() != CV_8UC3 || bicubic.type() != CV_8UC3) return result;
+
+    cv::Mat rawYCrCb;
+    cv::Mat bicubicYCrCb;
+    cv::Mat rawY;
+    cv::Mat bicubicY;
+    cv::cvtColor(raw, rawYCrCb, cv::COLOR_BGR2YCrCb);
+    cv::cvtColor(bicubic, bicubicYCrCb, cv::COLOR_BGR2YCrCb);
+    cv::extractChannel(rawYCrCb, rawY, 0);
+    cv::extractChannel(bicubicYCrCb, bicubicY, 0);
+
+    cv::Mat edges;
+    cv::Canny(bicubicY, edges, 50.0, 150.0, 3);
+    result.edgeCount = static_cast<size_t>(cv::countNonZero(edges));
+    cv::Mat edgeBand;
+    constexpr int kBandRadiusPx = 8;
+    const cv::Mat bandKernel = cv::getStructuringElement(
+        cv::MORPH_ELLIPSE,
+        cv::Size(kBandRadiusPx * 2 + 1, kBandRadiusPx * 2 + 1));
+    cv::dilate(edges, edgeBand, bandKernel);
+    cv::Mat difference;
+    cv::absdiff(rawY, bicubicY, difference);
+
+    constexpr size_t kMaximumSamples = 262'144;
+    size_t edgePixelCount = 0;
+    for (int y = 0; y < edgeBand.rows; ++y) {
+        const std::uint8_t* maskRow = edgeBand.ptr<std::uint8_t>(y);
+        for (int x = 0; x < edgeBand.cols; ++x) {
+            if (maskRow[x] != 0) ++edgePixelCount;
+        }
+    }
+    result.edgeBandPixelCount = edgePixelCount;
+    if (edgePixelCount > 0) {
+        const size_t sampleStride = std::max<size_t>(
+            1, (edgePixelCount + kMaximumSamples - 1) / kMaximumSamples);
+        std::vector<std::uint8_t> differences;
+        differences.reserve(std::min(edgePixelCount, kMaximumSamples));
+        size_t edgePixelIndex = 0;
+        std::uint64_t sum = 0;
+        for (int y = 0; y < edgeBand.rows; ++y) {
+            const std::uint8_t* maskRow = edgeBand.ptr<std::uint8_t>(y);
+            const std::uint8_t* differenceRow = difference.ptr<std::uint8_t>(y);
+            for (int x = 0; x < edgeBand.cols; ++x) {
+                if (maskRow[x] == 0) continue;
+                if (edgePixelIndex++ % sampleStride != 0) continue;
+                differences.push_back(differenceRow[x]);
+                sum += differenceRow[x];
+            }
+        }
+        result.sampleCount = differences.size();
+        if (!differences.empty()) {
+            result.meanAbsLuma = static_cast<double>(sum) /
+                static_cast<double>(differences.size());
+            result.medianAbsLuma = medianOfValues(differences);
+            const size_t p95Index = static_cast<size_t>(std::ceil(
+                0.95 * static_cast<double>(differences.size() - 1)));
+            auto p95 = differences.begin() + static_cast<std::ptrdiff_t>(p95Index);
+            std::nth_element(differences.begin(), p95, differences.end());
+            result.p95AbsLuma = static_cast<double>(*p95);
+        }
+    }
+
+    // A halo overshoot is the SR luma excursion beyond the two bicubic endpoint
+    // levels along the local edge normal. This is an edge-artifact proxy rather
+    // than a ground-truth image-quality score; sample density is capped.
+    const auto sampleBilinear = [](const cv::Mat& gray, float x, float y,
+                                   double& value) -> bool {
+        if (x < 0.0f || y < 0.0f ||
+            x > static_cast<float>(gray.cols - 1) ||
+            y > static_cast<float>(gray.rows - 1)) return false;
+        const int x0 = static_cast<int>(std::floor(x));
+        const int y0 = static_cast<int>(std::floor(y));
+        const int x1 = std::min(x0 + 1, gray.cols - 1);
+        const int y1 = std::min(y0 + 1, gray.rows - 1);
+        const float fractionX = x - static_cast<float>(x0);
+        const float fractionY = y - static_cast<float>(y0);
+        const std::uint8_t* row0 = gray.ptr<std::uint8_t>(y0);
+        const std::uint8_t* row1 = gray.ptr<std::uint8_t>(y1);
+        const float top = row0[x0] * (1.0f - fractionX) + row0[x1] * fractionX;
+        const float bottom = row1[x0] * (1.0f - fractionX) + row1[x1] * fractionX;
+        value = top * (1.0f - fractionY) + bottom * fractionY;
+        return std::isfinite(value);
+    };
+    constexpr float kProfileEndpointOffsetPx = 12.0f;
+    constexpr int kProfileBandRadiusPx = 8;
+    const size_t profileStride = std::max<size_t>(
+        1, (result.edgeCount + kMaximumSamples - 1) / kMaximumSamples);
+    std::vector<double> overshoots;
+    overshoots.reserve(std::min(result.edgeCount, kMaximumSamples));
+    size_t edgeIndex = 0;
+    for (int y = 0; y < edges.rows; ++y) {
+        const std::uint8_t* edgeRow = edges.ptr<std::uint8_t>(y);
+        for (int x = 0; x < edges.cols; ++x) {
+            if (edgeRow[x] == 0) continue;
+            if (edgeIndex++ % profileStride != 0) continue;
+            if (x <= 0 || x >= bicubicY.cols - 1 ||
+                y <= 0 || y >= bicubicY.rows - 1) continue;
+            const std::uint8_t* rowAbove = bicubicY.ptr<std::uint8_t>(y - 1);
+            const std::uint8_t* rowCenter = bicubicY.ptr<std::uint8_t>(y);
+            const std::uint8_t* rowBelow = bicubicY.ptr<std::uint8_t>(y + 1);
+            const float gx = 0.5f * (
+                static_cast<float>(rowCenter[x + 1]) - static_cast<float>(rowCenter[x - 1]));
+            const float gy = 0.5f * (
+                static_cast<float>(rowBelow[x]) - static_cast<float>(rowAbove[x]));
+            const float magnitude = std::sqrt(gx * gx + gy * gy);
+            if (!std::isfinite(magnitude) || magnitude < 1e-3f) continue;
+            const float normalX = gx / magnitude;
+            const float normalY = gy / magnitude;
+            double endpointA = 0.0;
+            double endpointB = 0.0;
+            if (!sampleBilinear(bicubicY,
+                                x - normalX * kProfileEndpointOffsetPx,
+                                y - normalY * kProfileEndpointOffsetPx,
+                                endpointA) ||
+                !sampleBilinear(bicubicY,
+                                x + normalX * kProfileEndpointOffsetPx,
+                                y + normalY * kProfileEndpointOffsetPx,
+                                endpointB)) continue;
+            const double lowEndpoint = std::min(endpointA, endpointB);
+            const double highEndpoint = std::max(endpointA, endpointB);
+            double maximumOvershoot = 0.0;
+            for (int offset = -kProfileBandRadiusPx;
+                 offset <= kProfileBandRadiusPx; ++offset) {
+                const float sampleX = x + normalX * static_cast<float>(offset);
+                const float sampleY = y + normalY * static_cast<float>(offset);
+                double srLuma = 0.0;
+                if (!sampleBilinear(rawY, sampleX, sampleY, srLuma)) continue;
+                maximumOvershoot = std::max(
+                    maximumOvershoot,
+                    std::max(srLuma - highEndpoint, lowEndpoint - srLuma));
+            }
+            overshoots.push_back(std::max(0.0, maximumOvershoot));
+        }
+    }
+    result.edgeProfileCount = overshoots.size();
+    if (!overshoots.empty()) {
+        double sum = 0.0;
+        for (const double overshoot : overshoots) sum += overshoot;
+        result.meanOvershootLuma = sum / static_cast<double>(overshoots.size());
+        result.maxOvershootLuma = *std::max_element(overshoots.begin(), overshoots.end());
+        result.medianOvershootLuma = medianOfValues(overshoots);
+        const size_t p95Index = static_cast<size_t>(std::ceil(
+            0.95 * static_cast<double>(overshoots.size() - 1)));
+        auto p95 = overshoots.begin() + static_cast<std::ptrdiff_t>(p95Index);
+        std::nth_element(overshoots.begin(), p95, overshoots.end());
+        result.p95OvershootLuma = *p95;
+    }
     return result;
 }
 
@@ -317,6 +608,7 @@ TileBoundaryStats analyzeTileBoundaries(const cv::Mat& raw,
 SrDebugStats writeDebugInputArtifacts(const std::string& directory,
                                       const cv::Mat& inputRoi,
                                       const cv::Mat& rawOutput,
+                                      float zoomRatio,
                                       const zoomforge::SuperResConfig& config) noexcept {
     SrDebugStats stats;
     if (directory.empty()) {
@@ -369,6 +661,85 @@ SrDebugStats writeDebugInputArtifacts(const std::string& directory,
             stats.medianRatio = cellStats.medianRatio;
             stats.p90Ratio = cellStats.p90Ratio;
             stats.belowThresholdPercent = cellStats.belowThresholdPercent;
+            stats.cellRatios = cellStats.cellRatios;
+            std::ofstream cellCsv(directory + "/sharpness_cells.csv",
+                                  std::ios::out | std::ios::binary | std::ios::trunc);
+            if (cellCsv) {
+                cellCsv << "x,y,width,height,srLaplacianVariance,bicubicLaplacianVariance,srOverBicubicRatio\n";
+                cellCsv << std::fixed << std::setprecision(6);
+            }
+            for (const CellSharpnessSample& cell : stats.cellRatios) {
+                if (cellCsv) {
+                    cellCsv << cell.x << ',' << cell.y << ',' << cell.width << ','
+                            << cell.height << ',' << cell.srVariance << ','
+                            << cell.bicubicVariance << ',' << cell.ratio << '\n';
+                }
+                SR_LOGI("MODEL_TEST real_capture_cell zoomRatio=%.3f "
+                        "nativeSRResolution=%dx%d cellXY=%d,%d cellSize=%dx%d "
+                        "srLaplacianVariance=%.6f bicubicLaplacianVariance=%.6f "
+                        "srOverBicubicSharpnessRatio=%.6f",
+                        zoomRatio, rawForDebug.cols, rawForDebug.rows,
+                        cell.x + stats.crop.x, cell.y + stats.crop.y,
+                        cell.width, cell.height, cell.srVariance,
+                        cell.bicubicVariance, cell.ratio);
+            }
+            if (cellCsv) {
+                cellCsv.flush();
+                stats.cellRatiosCsvSaved = static_cast<bool>(cellCsv);
+            }
+            if (stats.cellRatiosCsvSaved) {
+                SR_LOGI("MODEL_TEST real_capture_cell_ratios_saved zoomRatio=%.3f "
+                        "nativeSRResolution=%dx%d cells=%zu path=%s/sharpness_cells.csv",
+                        zoomRatio, rawForDebug.cols, rawForDebug.rows,
+                        stats.cellRatios.size(), directory.c_str());
+            } else {
+                SR_LOGW("MODEL_TEST real_capture_cell_ratios_unavailable zoomRatio=%.3f "
+                        "reason=could not write sharpness_cells.csv",
+                        zoomRatio);
+            }
+            const FlatRegionNoiseStats flatNoise =
+                analyzeFlatRegionNoiseMad(rawForDebug, bicubic);
+            stats.flatRegionNoiseMad = flatNoise.mad;
+            stats.flatRegionCellCount = flatNoise.flatCellCount;
+            stats.flatRegionPixelCount = flatNoise.flatPixelCount;
+            stats.flatRegionSampleCount = flatNoise.sampleCount;
+            SR_LOGI("MODEL_TEST real_capture flat_region_noise zoomRatio=%.3f "
+                    "nativeSRResolution=%dx%d medianAbsoluteDeviationLuma=%.4f "
+                    "flatCells=%zu flatPixels=%zu samples=%zu "
+                    "bicubicCellStdDevThreshold=%.2f",
+                    zoomRatio, rawForDebug.cols, rawForDebug.rows,
+                    stats.flatRegionNoiseMad, stats.flatRegionCellCount,
+                    stats.flatRegionPixelCount, stats.flatRegionSampleCount,
+                    stats.flatRegionStdDevThreshold);
+            const EdgeHaloStats edgeHalo = analyzeEdgeHalo(rawForDebug, bicubic);
+            stats.edgeHaloProxyMeanAbsLuma = edgeHalo.meanAbsLuma;
+            stats.edgeHaloProxyMedianAbsLuma = edgeHalo.medianAbsLuma;
+            stats.edgeHaloProxyP95AbsLuma = edgeHalo.p95AbsLuma;
+            stats.edgeHaloOvershootMeanLuma = edgeHalo.meanOvershootLuma;
+            stats.edgeHaloOvershootMedianLuma = edgeHalo.medianOvershootLuma;
+            stats.edgeHaloOvershootP95Luma = edgeHalo.p95OvershootLuma;
+            stats.edgeHaloOvershootMaxLuma = edgeHalo.maxOvershootLuma;
+            stats.edgeHaloProfileCount = edgeHalo.edgeProfileCount;
+            stats.edgeCount = edgeHalo.edgeCount;
+            stats.edgeBandPixelCount = edgeHalo.edgeBandPixelCount;
+            stats.edgeBandSampleCount = edgeHalo.sampleCount;
+            SR_LOGI("MODEL_TEST real_capture edge_halo zoomRatio=%.3f "
+                    "nativeSRResolution=%dx%d haloOvershootLumaMean=%.4f "
+                    "haloOvershootLumaMedian=%.4f haloOvershootLumaP95=%.4f "
+                    "haloOvershootLumaMax=%.4f validEdgeProfiles=%zu "
+                    "edgeBandAbsDifferenceLumaP95=%.4f cannyEdges=%zu "
+                    "edgeBandRadiusPx=%d endpointOffsetPx=%d edgeBandPixels=%zu edgeBandSamples=%zu "
+                    "method=per-edge maximum SR overshoot beyond bicubic endpoint levels (endpoints +/-12px; profile +/-8px)",
+                    zoomRatio, rawForDebug.cols, rawForDebug.rows,
+                    stats.edgeHaloOvershootMeanLuma,
+                    stats.edgeHaloOvershootMedianLuma,
+                    stats.edgeHaloOvershootP95Luma,
+                    stats.edgeHaloOvershootMaxLuma,
+                    stats.edgeHaloProfileCount,
+                    stats.edgeHaloProxyP95AbsLuma,
+                    stats.edgeCount, stats.edgeHaloBandRadiusPx,
+                    stats.edgeHaloEndpointOffsetPx,
+                    stats.edgeBandPixelCount, stats.edgeBandSampleCount);
             const TileBoundaryStats boundaryStats = analyzeTileBoundaries(
                 rawForDebug, stats.crop, rawOutput.cols, rawOutput.rows,
                 config.tileSize, config.overlap, config.scale);
@@ -513,7 +884,32 @@ void writeDebugMetricsJson(const std::string& directory,
                 << ", \"median\": " << stats.medianRatio
                 << ", \"p90\": " << stats.p90Ratio
                 << ", \"below1_2Percent\": " << stats.belowThresholdPercent
-                << ", \"cellCount\": " << stats.cellCount << "},\n"
+                << ", \"cellCount\": " << stats.cellCount
+                << ", \"nativeSRResolutionNoResizeBack\": true"
+                << ", \"cellRatiosCsv\": \"sharpness_cells.csv\""
+                << ", \"cellRatiosCsvSaved\": " << (stats.cellRatiosCsvSaved ? "true" : "false") << "},\n"
+                << "  \"flatRegionNoiseMAD\": {\"lumaMAD\": "
+                << stats.flatRegionNoiseMad << ", \"flatCellStdDevThreshold\": "
+                << stats.flatRegionStdDevThreshold << ", \"flatCellCount\": "
+                << stats.flatRegionCellCount << ", \"flatPixelCount\": "
+                << stats.flatRegionPixelCount << ", \"sampleCount\": "
+                << stats.flatRegionSampleCount
+                << ", \"method\": \"MAD of SR luma minus 3x3 median in 64x64 cells with bicubic luma stddev at or below threshold\"},\n"
+                << "  \"edgeHaloProxy\": {\"meanAbsSrMinusBicubicLuma\": "
+                << stats.edgeHaloProxyMeanAbsLuma << ", \"medianAbsSrMinusBicubicLuma\": "
+                << stats.edgeHaloProxyMedianAbsLuma << ", \"p95AbsSrMinusBicubicLuma\": "
+                << stats.edgeHaloProxyP95AbsLuma << ", \"cannyEdgeCount\": "
+                << stats.edgeCount << ", \"bandRadiusPx\": "
+                << stats.edgeHaloBandRadiusPx << ", \"bandPixelCount\": "
+                << stats.edgeBandPixelCount << ", \"sampleCount\": "
+                << stats.edgeBandSampleCount
+                << ", \"haloOvershootMeanLuma\": " << stats.edgeHaloOvershootMeanLuma
+                << ", \"haloOvershootMedianLuma\": " << stats.edgeHaloOvershootMedianLuma
+                << ", \"haloOvershootP95Luma\": " << stats.edgeHaloOvershootP95Luma
+                << ", \"haloOvershootMaxLuma\": " << stats.edgeHaloOvershootMaxLuma
+                << ", \"validEdgeProfiles\": " << stats.edgeHaloProfileCount
+                << ", \"endpointOffsetPx\": " << stats.edgeHaloEndpointOffsetPx
+                << ", \"method\": \"per-edge maximum SR luma overshoot beyond bicubic endpoint levels 12px from a Canny edge, sampled within +/-8px; these per-edge values are summarized above. Edge-band absolute difference is a separate deviation proxy\"},\n"
                 << "  \"tileBoundarySharpness\": {\"boundaryVariance\": "
                 << stats.boundaryVariance << ", \"insideTileVariance\": "
                 << stats.insideTileVariance << ", \"ratio\": "
@@ -581,7 +977,7 @@ bool scheduleDebugArtifactsAsync(
                     config.tileSize = tileSize;
                     config.overlap = overlap;
                     stats = writeDebugInputArtifacts(
-                        directory, inputRoi, rawOutput, config);
+                        directory, inputRoi, rawOutput, zoomRatio, config);
                     safeWriteDebugPng(directory + "/final.png", finalOutput,
                                       "final.png");
                 } catch (const cv::Exception& error) {

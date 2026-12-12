@@ -14,6 +14,10 @@ internal object SuperResModelSpec {
     const val PARAM_SHA256 = "77e97ac977c2572ca9d94374a098407845f4fc76eed82cf03c70c9c829b61af3"
     const val BIN_SHA256 = "01450f4a79b81c0f1f3eeefc31121167886125c25e41a6d4773e8ec8062528a1"
 
+    // Diagnostic-only synthetic/model benchmark. Keep disabled in shipped builds;
+    // enable explicitly in a debug build when collecting baseline measurements.
+    const val DEBUG_MODEL_TEST = false
+
     const val SCALE = 4
     const val TILE_SIZE = 256
     const val OVERLAP = 32

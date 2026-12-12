@@ -17,10 +17,15 @@
 #include <cstdint>
 #include <exception>
 #include <cstring>
+#include <cmath>
+#include <iomanip>
 #include <limits>
 #include <mutex>
 #include <new>
+#include <sstream>
+#include <utility>
 
+#include "ai_super_res.h"
 #include "burst_pipeline.h"
 
 namespace {
@@ -50,6 +55,109 @@ zoomforge::BurstPipeline* pipeline() {
         gPipeline = zoomforge::createPipeline();
     }
     return gPipeline.get();
+}
+
+std::string jsonEscape(const std::string& value) {
+    std::ostringstream escaped;
+    for (unsigned char character : value) {
+        switch (character) {
+            case '"': escaped << "\\\""; break;
+            case '\\': escaped << "\\\\"; break;
+            case '\b': escaped << "\\b"; break;
+            case '\f': escaped << "\\f"; break;
+            case '\n': escaped << "\\n"; break;
+            case '\r': escaped << "\\r"; break;
+            case '\t': escaped << "\\t"; break;
+            default:
+                if (character < 0x20) {
+                    escaped << "\\u00" << std::hex << std::setw(2)
+                            << std::setfill('0') << static_cast<int>(character)
+                            << std::dec << std::setfill(' ');
+                } else {
+                    escaped << static_cast<char>(character);
+                }
+        }
+    }
+    return escaped.str();
+}
+
+void appendJsonDouble(std::ostringstream& json, double value) {
+    if (!std::isfinite(value)) {
+        json << "null";
+    } else {
+        json << std::setprecision(10) << value;
+    }
+}
+
+std::string benchmarkBatchJson(
+    const zoomforge::SuperResBenchmarkBatchResult& result) {
+    std::ostringstream json;
+    json << "{\"initialized\":" << (result.initialized ? "true" : "false")
+         << ",\"backend\":\"" << jsonEscape(result.backend) << "\""
+         << ",\"error\":\"" << jsonEscape(result.error) << "\""
+         << ",\"initMs\":";
+    appendJsonDouble(json, result.initMs);
+    json << ",\"samples\":[";
+    for (size_t index = 0; index < result.samples.size(); ++index) {
+        if (index != 0) json << ',';
+        const auto& sample = result.samples[index];
+        const auto appendSampleDouble = [&json, &sample](double value) {
+            if (!sample.ok) json << "null";
+            else appendJsonDouble(json, value);
+        };
+        json << "{\"caseId\":\"" << jsonEscape(sample.caseId)
+             << "\",\"variant\":\"" << jsonEscape(sample.variant)
+             << "\",\"backend\":\"" << jsonEscape(sample.backend)
+             << "\",\"ok\":" << (sample.ok ? "true" : "false")
+             << ",\"outputWidth\":" << sample.outputWidth
+             << ",\"outputHeight\":" << sample.outputHeight
+             << ",\"tilesProcessed\":" << sample.tilesProcessed
+             << ",\"totalMs\":";
+        appendSampleDouble(sample.totalMs);
+        json << ",\"tileMs\":";
+        appendSampleDouble(sample.tileMs);
+        json << ",\"msPerTile\":";
+        appendSampleDouble(sample.msPerTile);
+        json << ",\"psnrSrDb\":";
+        appendSampleDouble(sample.psnrSrDb);
+        json << ",\"ssimSr\":";
+        appendSampleDouble(sample.ssimSr);
+        json << ",\"psnrBicubicDb\":";
+        appendSampleDouble(sample.psnrBicubicDb);
+        json << ",\"ssimBicubic\":";
+        appendSampleDouble(sample.ssimBicubic);
+        json << ",\"deltaPsnrVsBicubicDb\":";
+        appendSampleDouble(sample.deltaPsnrVsBicubicDb);
+        json << ",\"error\":\"" << jsonEscape(sample.error) << "\"}";
+    }
+    json << "]}";
+    return json.str();
+}
+
+jstring newJavaStringNoException(JNIEnv* env, const std::string& value) {
+    jstring result = env->NewStringUTF(value.c_str());
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return nullptr;
+    }
+    return result;
+}
+
+bool copyJavaString(JNIEnv* env, jstring value, std::string& output) {
+    if (!value) return false;
+    const char* chars = env->GetStringUTFChars(value, nullptr);
+    if (!chars) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return false;
+    }
+    try {
+        output.assign(chars);
+    } catch (...) {
+        env->ReleaseStringUTFChars(value, chars);
+        return false;
+    }
+    env->ReleaseStringUTFChars(value, chars);
+    return true;
 }
 
 }  // namespace
@@ -433,6 +541,140 @@ jint Java_com_magiccam_native_NativeBridge_nativeInitSuperRes(
     env->ReleaseStringUTFChars(outputBlobName, out);
     if (env->ExceptionCheck()) env->ExceptionClear();
     return rc;
+}
+
+jstring Java_com_magiccam_native_NativeBridge_nativeGetSuperResRuntimeInfo(
+    JNIEnv* env, jobject self, jlong ptr) {
+    clearJniException(self, env);
+    (void)ptr;
+    try {
+        const zoomforge::SuperResRuntimeInfo info = zoomforge::getSuperResRuntimeInfo();
+        std::ostringstream json;
+        json << "{\"ncnnVersion\":\"" << jsonEscape(info.ncnnVersion)
+             << "\",\"vulkanCompiled\":" << (info.vulkanCompiled ? "true" : "false")
+             << ",\"vulkanDeviceCount\":" << info.vulkanDeviceCount
+             << ",\"vulkanAvailable\":"
+             << ((info.vulkanCompiled && info.vulkanDeviceCount > 0) ? "true" : "false")
+             << "}";
+        return newJavaStringNoException(env, json.str());
+    } catch (...) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return newJavaStringNoException(
+            env,
+            "{\"ncnnVersion\":\"unknown\",\"vulkanCompiled\":false,\"vulkanDeviceCount\":0,\"vulkanAvailable\":false}");
+    }
+}
+
+jstring Java_com_magiccam_native_NativeBridge_nativeRunModelBenchmarkBatch(
+    JNIEnv* env, jobject self, jlong ptr,
+    jstring modelDir, jstring paramName, jstring binName,
+    jstring inputBlobName, jstring outputBlobName,
+    jobjectArray flattenedCases, jboolean useGpu,
+    jint scale, jint tileSize, jint overlap, jint numThreads,
+    jlong maxOutputPixels) {
+    clearJniException(self, env);
+    (void)ptr;
+    (void)self;
+    const auto makeFailureJson = [](const std::string& reason) {
+        zoomforge::SuperResBenchmarkBatchResult failed;
+        failed.error = reason;
+        return benchmarkBatchJson(failed);
+    };
+    try {
+        std::string modelDirValue;
+        std::string paramNameValue;
+        std::string binNameValue;
+        std::string inputBlobValue;
+        std::string outputBlobValue;
+        if (!copyJavaString(env, modelDir, modelDirValue) ||
+            !copyJavaString(env, paramName, paramNameValue) ||
+            !copyJavaString(env, binName, binNameValue) ||
+            !copyJavaString(env, inputBlobName, inputBlobValue) ||
+            !copyJavaString(env, outputBlobName, outputBlobValue)) {
+            const std::string json = makeFailureJson("could not read model benchmark JNI arguments");
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            return newJavaStringNoException(env, json);
+        }
+        if (!flattenedCases || maxOutputPixels <= 0 || scale <= 0 ||
+            tileSize <= 0 || numThreads <= 0) {
+            const std::string json = makeFailureJson("invalid model benchmark JNI arguments");
+            return newJavaStringNoException(env, json);
+        }
+        const jsize stringCount = env->GetArrayLength(flattenedCases);
+        constexpr jsize kFieldsPerCase = 6;
+        if (stringCount < 0 || stringCount % kFieldsPerCase != 0) {
+            const std::string json = makeFailureJson(
+                "model benchmark case array must contain six strings per case");
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            return newJavaStringNoException(env, json);
+        }
+
+        std::vector<zoomforge::SuperResBenchmarkCase> cases;
+        cases.reserve(static_cast<size_t>(stringCount / kFieldsPerCase));
+        for (jsize offset = 0; offset < stringCount; offset += kFieldsPerCase) {
+            std::string values[kFieldsPerCase];
+            bool validCase = true;
+            for (jsize field = 0; field < kFieldsPerCase; ++field) {
+                auto value = static_cast<jstring>(
+                    env->GetObjectArrayElement(flattenedCases, offset + field));
+                if (!value || !copyJavaString(env, value, values[field])) {
+                    validCase = false;
+                }
+                if (value) env->DeleteLocalRef(value);
+                if (env->ExceptionCheck()) {
+                    env->ExceptionClear();
+                    validCase = false;
+                }
+            }
+            if (!validCase) {
+                const std::string json = makeFailureJson(
+                    "could not read a model benchmark case path from JNI");
+                return newJavaStringNoException(env, json);
+            }
+            zoomforge::SuperResBenchmarkCase testCase;
+            testCase.caseId = std::move(values[0]);
+            testCase.variant = std::move(values[1]);
+            testCase.inputPath = std::move(values[2]);
+            testCase.referencePath = std::move(values[3]);
+            testCase.modelOutputPath = std::move(values[4]);
+            testCase.bicubicOutputPath = std::move(values[5]);
+            cases.push_back(std::move(testCase));
+        }
+
+        zoomforge::SuperResConfig config;
+        config.scale = scale;
+        config.tileSize = tileSize;
+        config.overlap = overlap;
+        config.numThreads = numThreads;
+        config.useGpu = useGpu == JNI_TRUE;
+        config.maxOutputPixels = static_cast<std::uint64_t>(maxOutputPixels);
+        config.inputBlobName = std::move(inputBlobValue);
+        config.outputBlobName = std::move(outputBlobValue);
+        config.claheClip = 0.0f;
+        config.sharpenAmount = 0.0f;
+        const auto result = zoomforge::runSuperResBenchmarkBatch(
+            modelDirValue, paramNameValue, binNameValue, cases, config);
+        const std::string json = benchmarkBatchJson(result);
+        jstring output = env->NewStringUTF(json.c_str());
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return nullptr;
+        }
+        return output;
+    } catch (const std::bad_alloc&) {
+        const std::string json = makeFailureJson("out of memory preparing model benchmark JNI call");
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return newJavaStringNoException(env, json);
+    } catch (const std::exception& error) {
+        const std::string json = makeFailureJson(
+            std::string("model benchmark JNI exception: ") + error.what());
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return newJavaStringNoException(env, json);
+    } catch (...) {
+        const std::string json = makeFailureJson("model benchmark JNI failed with unknown exception");
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return newJavaStringNoException(env, json);
+    }
 }
 
 jstring Java_com_magiccam_native_NativeBridge_nativeGetLastError(

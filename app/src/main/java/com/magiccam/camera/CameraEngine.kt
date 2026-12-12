@@ -83,6 +83,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 private const val TAG = "MagicCam/CameraX"
@@ -95,6 +96,14 @@ private const val FLASH_ON = 2
 private const val BURST_FRAME_TIMEOUT_MS = 7_000L
 private const val MAX_CAPTURE_RESULT_CACHE = 64
 private const val ANALYSIS_SIZE_LOG_LIMIT = 24
+
+private fun modelTestZoomLabel(zoomRatio: Float): String? {
+    if (!zoomRatio.isFinite() || zoomRatio <= 0f) return null
+    val targetLevels = listOf(1f to "1x", 5f to "5x", 10f to "10x")
+    return targetLevels.firstOrNull { (target, _) ->
+        abs(zoomRatio - target) <= maxOf(0.05f, target * 0.03f)
+    }?.second
+}
 
 /**
  * CameraX camera controller and post-capture native pipeline coordinator.
@@ -836,6 +845,7 @@ open class CameraEngine(appContext: Context?) {
             return
         }
         val aiEnhancementRequested = _ui.value.aiEnhanceEnabled
+        val zoomRatioAtShutter = _ui.value.zoomRatio
         val mergeMode = BurstCaptureConfig.mergeMode
         val frameCollector = if (imageAnalysis != null && mergeMode != MergeMode.OFF) {
             createBurstCollector(
@@ -881,7 +891,7 @@ open class CameraEngine(appContext: Context?) {
                 Log.i(
                     SR_TAG,
                     "capture pipeline source=ImageCapture dimensions=${captureDimensions?.first}x${captureDimensions?.second} " +
-                        "captureFileBytes=${File(sourcePath).length()} zoomRatio=${_ui.value.zoomRatio} " +
+                        "captureFileBytes=${File(sourcePath).length()} zoomRatio=$zoomRatioAtShutter " +
                         "analysisCropComparison=see burst frame cropRect/sensorCrop logs " +
                         "stillCropEquality=not-assumed path=${File(sourcePath).name}"
                 )
@@ -889,10 +899,21 @@ open class CameraEngine(appContext: Context?) {
                 // Run SR directly from the full-resolution ImageCapture file
                 // before waiting for or exporting any low-resolution analysis
                 // merge. This makes merge success/failure irrelevant to SR.
+                if (BuildConfig.DEBUG && SuperResModelSpec.DEBUG_MODEL_TEST && !aiEnhancementRequested) {
+                    val testZoom = modelTestZoomLabel(zoomRatioAtShutter)
+                    if (testZoom != null) {
+                        Log.i(
+                            SR_TAG,
+                            "MODEL_TEST real capture diagnostics unavailable zoomLevel=$testZoom " +
+                                "zoomRatio=$zoomRatioAtShutter reason=AI enhancement is off; " +
+                                "no native SR output exists for comparison"
+                        )
+                    }
+                }
                 val aiStartNs = System.nanoTime()
                 val aiAttempt = if (aiEnhancementRequested) {
                     try {
-                        enhanceCapturedImage(sourcePath)
+                        enhanceCapturedImage(sourcePath, zoomRatioAtShutter)
                     } catch (error: CancellationException) {
                         throw error
                     } catch (error: Throwable) {
@@ -992,6 +1013,21 @@ open class CameraEngine(appContext: Context?) {
                 }
                 onResult(captureResult)
                 callbackSent = true
+                if (BuildConfig.DEBUG && SuperResModelSpec.DEBUG_MODEL_TEST) {
+                    val harnessContext = context
+                    if (harnessContext != null) {
+                        // Run after the ordinary capture result has been delivered;
+                        // the isolated benchmark must not delay or replace it.
+                        scope.launch(Dispatchers.IO) {
+                            runCatching { DebugModelTestHarness.runOnce(harnessContext) }
+                                .onFailure { error ->
+                                    Log.e(SR_TAG, "MODEL_TEST harness failed safely after capture", error)
+                                }
+                        }
+                    } else {
+                        Log.w(SR_TAG, "MODEL_TEST harness skipped reason=application context unavailable")
+                    }
+                }
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
@@ -2244,8 +2280,24 @@ open class CameraEngine(appContext: Context?) {
     }
 
     /** Run x4 tiled SR from the staged, original ImageCapture JPEG into a file. */
-    private suspend fun enhanceCapturedImage(sourcePath: String): CaptureImageEnhancement {
+    private suspend fun enhanceCapturedImage(
+        sourcePath: String,
+        zoomRatioAtCapture: Float
+    ): CaptureImageEnhancement {
         val startNs = System.nanoTime()
+        val modelTestZoom = if (BuildConfig.DEBUG && SuperResModelSpec.DEBUG_MODEL_TEST) {
+            modelTestZoomLabel(zoomRatioAtCapture)
+        } else {
+            null
+        }
+        val runModelTestCaptureDiagnostics = modelTestZoom != null
+        if (BuildConfig.DEBUG && SuperResModelSpec.DEBUG_MODEL_TEST && modelTestZoom == null) {
+            Log.i(
+                SR_TAG,
+                "MODEL_TEST real capture diagnostics skipped zoomRatio=$zoomRatioAtCapture " +
+                    "reason=only captures near 1x, 5x, and 10x are sampled"
+            )
+        }
         var outputFile: File? = null
         fun failed(reason: String): CaptureImageEnhancement {
             outputFile?.let { runCatching { it.delete() } }
@@ -2255,6 +2307,13 @@ open class CameraEngine(appContext: Context?) {
                 "capture-file SR fallback source=ImageCapture path=${File(sourcePath).name} " +
                     "elapsedMs=$elapsedMs reason=$reason"
             )
+            if (runModelTestCaptureDiagnostics) {
+                Log.w(
+                    SR_TAG,
+                    "MODEL_TEST real capture diagnostics unavailable zoomLevel=$modelTestZoom " +
+                        "zoomRatio=$zoomRatioAtCapture reason=$reason"
+                )
+            }
             return CaptureImageEnhancement(
                 elapsedMs = elapsedMs,
                 fallbackReason = reason
@@ -2279,27 +2338,46 @@ open class CameraEngine(appContext: Context?) {
         if (initFailure != null) return failed("NCNN initialization failed: $initFailure")
 
         val ctx = context ?: return failed("Application context is unavailable")
-        val debugDirectory = if (BuildConfig.DEBUG && DEBUG_SR) {
+        val requestDebugArtifacts = BuildConfig.DEBUG && (DEBUG_SR || runModelTestCaptureDiagnostics)
+        val debugDirectory = if (requestDebugArtifacts) {
             runCatching {
-                File(ctx.cacheDir, "sr_debug/${System.currentTimeMillis()}").also { directory ->
-                    if (!directory.mkdirs() && !directory.isDirectory) {
-                        throw IllegalStateException("Could not create SR debug cache directory")
+                val timestamp = "${System.currentTimeMillis()}_${System.nanoTime()}"
+                val directory = if (runModelTestCaptureDiagnostics) {
+                    val root = ctx.getExternalFilesDir("model_test")
+                        ?: File(ctx.filesDir, "model_test")
+                    File(root, "captures/${modelTestZoom}_$timestamp")
+                } else {
+                    File(ctx.cacheDir, "sr_debug/$timestamp")
+                }
+                directory.also {
+                    if (!it.mkdirs() && !it.isDirectory) {
+                        throw IllegalStateException("Could not create SR debug directory")
                     }
                 }
             }.onFailure { error ->
-                Log.w(SR_TAG, "DEBUG_SR disabled for this capture: ${error.message ?: error.javaClass.simpleName}", error)
+                Log.w(
+                    SR_TAG,
+                    "debug SR artifacts disabled for this capture: ${error.message ?: error.javaClass.simpleName}",
+                    error
+                )
             }.getOrNull()
         } else {
             null
         }
         val debugSr = debugDirectory != null
+        if (runModelTestCaptureDiagnostics && !debugSr) {
+            Log.w(
+                SR_TAG,
+                "MODEL_TEST real capture diagnostics disabled zoomLevel=$modelTestZoom " +
+                    "reason=diagnostic directory could not be created"
+            )
+        }
         val captureFileBytes = File(sourcePath).length()
-        val zoomRatioAtCapture = _ui.value.zoomRatio
         Log.i(
             SR_TAG,
             "capture-file SR request zoomRatio=$zoomRatioAtCapture captureFileBytes=$captureFileBytes " +
-                "DEBUG_SR=$debugSr debugDirectory=${debugDirectory?.absolutePath ?: "disabled"} " +
-                "worker=Dispatchers.IO"
+                "DEBUG_SR=$debugSr MODEL_TEST_CAPTURE=$runModelTestCaptureDiagnostics " +
+                "debugDirectory=${debugDirectory?.absolutePath ?: "disabled"} worker=Dispatchers.IO"
         )
         outputFile = File(
             ctx.cacheDir,

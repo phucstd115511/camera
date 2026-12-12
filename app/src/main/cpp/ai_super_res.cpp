@@ -11,6 +11,7 @@
 #include "ai_super_res.h"
 #include "super_res_model_contract.h"
 
+#include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 #include <opencv2/photo.hpp>
 
@@ -807,3 +808,244 @@ std::unique_ptr<zoomforge::SuperResEngine> zoomforge::createSuperResEngine() {
     return std::make_unique<zoomforge::StubSuperResEngine>();
 #endif
 }
+
+namespace zoomforge {
+namespace {
+
+double benchmarkPsnr(const cv::Mat& reference, const cv::Mat& candidate) {
+    if (reference.empty() || candidate.empty() ||
+        reference.size() != candidate.size() ||
+        reference.type() != CV_8UC3 || candidate.type() != CV_8UC3) {
+        return -1.0;
+    }
+    const double squaredError = cv::norm(reference, candidate, cv::NORM_L2SQR);
+    const double sampleCount = static_cast<double>(reference.total()) * 3.0;
+    if (!(sampleCount > 0.0)) return -1.0;
+    const double mse = squaredError / sampleCount;
+    if (mse == 0.0) return std::numeric_limits<double>::infinity();
+    return std::isfinite(mse) && mse > 0.0
+        ? 10.0 * std::log10((255.0 * 255.0) / mse) : -1.0;
+}
+
+double benchmarkSsimLuma(const cv::Mat& reference, const cv::Mat& candidate) {
+    if (reference.empty() || candidate.empty() ||
+        reference.size() != candidate.size() ||
+        reference.type() != CV_8UC3 || candidate.type() != CV_8UC3) {
+        return -1.0;
+    }
+    cv::Mat referenceGray8;
+    cv::Mat candidateGray8;
+    cv::cvtColor(reference, referenceGray8, cv::COLOR_BGR2GRAY);
+    cv::cvtColor(candidate, candidateGray8, cv::COLOR_BGR2GRAY);
+    cv::Mat referenceGray;
+    cv::Mat candidateGray;
+    referenceGray8.convertTo(referenceGray, CV_32F);
+    candidateGray8.convertTo(candidateGray, CV_32F);
+
+    cv::Mat muReference;
+    cv::Mat muCandidate;
+    constexpr int kWindow = 11;
+    constexpr double kSigma = 1.5;
+    cv::GaussianBlur(referenceGray, muReference, cv::Size(kWindow, kWindow),
+                     kSigma, kSigma, cv::BORDER_REFLECT);
+    cv::GaussianBlur(candidateGray, muCandidate, cv::Size(kWindow, kWindow),
+                     kSigma, kSigma, cv::BORDER_REFLECT);
+
+    cv::Mat referenceSquared;
+    cv::Mat candidateSquared;
+    cv::Mat crossProduct;
+    cv::multiply(referenceGray, referenceGray, referenceSquared);
+    cv::multiply(candidateGray, candidateGray, candidateSquared);
+    cv::multiply(referenceGray, candidateGray, crossProduct);
+    cv::Mat sigmaReference;
+    cv::Mat sigmaCandidate;
+    cv::Mat sigmaCross;
+    cv::GaussianBlur(referenceSquared, sigmaReference,
+                     cv::Size(kWindow, kWindow), kSigma, kSigma,
+                     cv::BORDER_REFLECT);
+    cv::GaussianBlur(candidateSquared, sigmaCandidate,
+                     cv::Size(kWindow, kWindow), kSigma, kSigma,
+                     cv::BORDER_REFLECT);
+    cv::GaussianBlur(crossProduct, sigmaCross,
+                     cv::Size(kWindow, kWindow), kSigma, kSigma,
+                     cv::BORDER_REFLECT);
+
+    cv::Mat muReferenceSquared;
+    cv::Mat muCandidateSquared;
+    cv::Mat muProduct;
+    cv::multiply(muReference, muReference, muReferenceSquared);
+    cv::multiply(muCandidate, muCandidate, muCandidateSquared);
+    cv::multiply(muReference, muCandidate, muProduct);
+    sigmaReference -= muReferenceSquared;
+    sigmaCandidate -= muCandidateSquared;
+    sigmaCross -= muProduct;
+
+    constexpr double kC1 = (0.01 * 255.0) * (0.01 * 255.0);
+    constexpr double kC2 = (0.03 * 255.0) * (0.03 * 255.0);
+    cv::Mat luminanceNumerator = 2.0 * muProduct + kC1;
+    cv::Mat contrastNumerator = 2.0 * sigmaCross + kC2;
+    cv::Mat luminanceDenominator = muReferenceSquared + muCandidateSquared + kC1;
+    cv::Mat contrastDenominator = sigmaReference + sigmaCandidate + kC2;
+    cv::Mat numerator;
+    cv::Mat denominator;
+    cv::multiply(luminanceNumerator, contrastNumerator, numerator);
+    cv::multiply(luminanceDenominator, contrastDenominator, denominator);
+    cv::Mat ssimMap;
+    cv::divide(numerator, denominator, ssimMap);
+    const double mean = cv::mean(ssimMap)[0];
+    return std::isfinite(mean) ? mean : -1.0;
+}
+
+}  // namespace
+
+SuperResRuntimeInfo getSuperResRuntimeInfo() {
+    SuperResRuntimeInfo info;
+    info.ncnnVersion = ZOOMFORGE_NCNN_VERSION;
+#if defined(ZOOMFORGE_HAVE_NCNN) && defined(NCNN_VULKAN) && NCNN_VULKAN
+    info.vulkanCompiled = true;
+    info.vulkanDeviceCount = ncnn::get_gpu_count();
+#endif
+    return info;
+}
+
+SuperResBenchmarkBatchResult runSuperResBenchmarkBatch(
+    const std::string& modelDir,
+    const std::string& paramName,
+    const std::string& binName,
+    const std::vector<SuperResBenchmarkCase>& cases,
+    const SuperResConfig& config) {
+    SuperResBenchmarkBatchResult batch;
+    batch.backend = config.useGpu ? "ncnn-vulkan" : "ncnn-cpu";
+    if (modelDir.empty() || paramName.empty() || binName.empty()) {
+        batch.error = "benchmark model directory/filenames are empty";
+        return batch;
+    }
+
+    SuperResConfig benchmarkConfig = config;
+    benchmarkConfig.DEBUG_SR = false;
+    benchmarkConfig.claheClip = 0.0f;
+    benchmarkConfig.sharpenAmount = 0.0f;
+    auto engine = createSuperResEngine();
+    if (!engine) {
+        batch.error = "createSuperResEngine returned null";
+        return batch;
+    }
+
+    const auto initStart = std::chrono::steady_clock::now();
+    int32_t initResult = -1;
+    try {
+        initResult = engine->init(modelDir, paramName, binName, benchmarkConfig);
+    } catch (const std::exception& error) {
+        batch.error = std::string("benchmark engine initialization threw: ") + error.what();
+    } catch (...) {
+        batch.error = "benchmark engine initialization threw an unknown exception";
+    }
+    batch.initMs = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - initStart).count();
+    if (initResult != 0) {
+        if (batch.error.empty()) batch.error = engine->lastError();
+        if (batch.error.empty()) batch.error = "benchmark engine initialization failed without details";
+        SR_LOGE("MODEL_TEST init failed backend=%s model=%s initMs=%.3f reason=%s",
+                batch.backend.c_str(), paramName.c_str(), batch.initMs,
+                batch.error.c_str());
+        return batch;
+    }
+
+    batch.initialized = true;
+    batch.error.clear();
+    SR_LOGI("MODEL_TEST init ok backend=%s model=%s scale=%d tileSize=%d overlap=%d "
+            "initMs=%.3f postProcessing=off",
+            batch.backend.c_str(), paramName.c_str(), benchmarkConfig.scale,
+            benchmarkConfig.tileSize, benchmarkConfig.overlap, batch.initMs);
+
+    batch.samples.reserve(cases.size());
+    for (const SuperResBenchmarkCase& testCase : cases) {
+        SuperResBenchmarkSample sample;
+        sample.caseId = testCase.caseId;
+        sample.variant = testCase.variant;
+        sample.backend = batch.backend;
+        try {
+            cv::Mat input = cv::imread(testCase.inputPath, cv::IMREAD_COLOR);
+            cv::Mat reference = cv::imread(testCase.referencePath, cv::IMREAD_COLOR);
+            if (input.empty()) {
+                sample.error = "could not decode synthetic input: " + testCase.inputPath;
+            } else if (reference.empty()) {
+                sample.error = "could not decode synthetic reference: " + testCase.referencePath;
+            } else if (input.type() != CV_8UC3 || reference.type() != CV_8UC3) {
+                sample.error = "benchmark input/reference must decode as CV_8UC3 BGR";
+            } else {
+                SuperResResult srResult = engine->process(input, benchmarkConfig);
+                if (!srResult.ok || srResult.output.empty()) {
+                    sample.error = srResult.error.empty()
+                        ? "NCNN returned no benchmark output" : srResult.error;
+                } else if (srResult.output.type() != CV_8UC3 ||
+                           srResult.output.cols != reference.cols ||
+                           srResult.output.rows != reference.rows) {
+                    sample.error = "model output dimensions do not match synthetic reference " +
+                        std::to_string(reference.cols) + "x" + std::to_string(reference.rows) +
+                        " actual=" + std::to_string(srResult.output.cols) + "x" +
+                        std::to_string(srResult.output.rows);
+                } else {
+                    cv::Mat bicubic;
+                    cv::resize(input, bicubic, reference.size(), 0.0, 0.0,
+                               cv::INTER_CUBIC);
+                    if (bicubic.empty() || bicubic.size() != reference.size()) {
+                        sample.error = "could not build bicubic benchmark baseline";
+                    } else if (!cv::imwrite(testCase.modelOutputPath, srResult.output)) {
+                        sample.error = "could not save model benchmark output: " +
+                                       testCase.modelOutputPath;
+                    } else if (!cv::imwrite(testCase.bicubicOutputPath, bicubic)) {
+                        sample.error = "could not save bicubic benchmark output: " +
+                                       testCase.bicubicOutputPath;
+                    } else {
+                        sample.outputWidth = srResult.output.cols;
+                        sample.outputHeight = srResult.output.rows;
+                        sample.tilesProcessed = srResult.tilesProcessed;
+                        sample.totalMs = srResult.totalMs;
+                        sample.tileMs = srResult.tileMs;
+                        sample.msPerTile = srResult.tilesProcessed > 0
+                            ? srResult.tileMs / srResult.tilesProcessed : -1.0;
+                        sample.backend = srResult.backend.empty()
+                            ? batch.backend : srResult.backend;
+                        sample.psnrSrDb = benchmarkPsnr(reference, srResult.output);
+                        sample.ssimSr = benchmarkSsimLuma(reference, srResult.output);
+                        sample.psnrBicubicDb = benchmarkPsnr(reference, bicubic);
+                        sample.ssimBicubic = benchmarkSsimLuma(reference, bicubic);
+                        sample.deltaPsnrVsBicubicDb =
+                            sample.psnrSrDb - sample.psnrBicubicDb;
+                        sample.ok = true;
+                    }
+                }
+            }
+        } catch (const cv::Exception& error) {
+            sample.error = std::string("OpenCV benchmark case failed: ") + error.what();
+        } catch (const std::bad_alloc&) {
+            sample.error = "out of memory during model benchmark case";
+        } catch (const std::exception& error) {
+            sample.error = std::string("model benchmark case threw: ") + error.what();
+        } catch (...) {
+            sample.error = "model benchmark case threw an unknown exception";
+        }
+
+        if (sample.ok) {
+            SR_LOGI("MODEL_TEST result model=%s backend=%s case=%s variant=%s "
+                    "PSNR_SR_dB=%.4f SSIM_SR_luma11=%.6f PSNR_bicubic_dB=%.4f "
+                    "SSIM_bicubic_luma11=%.6f beatsBicubic_dB=%.4f "
+                    "tileMs=%.3f tiles=%d msPerTile=%.3f",
+                    paramName.c_str(), sample.backend.c_str(),
+                    sample.caseId.c_str(), sample.variant.c_str(),
+                    sample.psnrSrDb, sample.ssimSr, sample.psnrBicubicDb,
+                    sample.ssimBicubic, sample.deltaPsnrVsBicubicDb,
+                    sample.tileMs, sample.tilesProcessed, sample.msPerTile);
+        } else {
+            SR_LOGE("MODEL_TEST case failed model=%s backend=%s case=%s variant=%s reason=%s",
+                    paramName.c_str(), batch.backend.c_str(),
+                    sample.caseId.c_str(), sample.variant.c_str(),
+                    sample.error.c_str());
+        }
+        batch.samples.push_back(std::move(sample));
+    }
+    engine->shutdown();
+    return batch;
+}
+}  // namespace zoomforge

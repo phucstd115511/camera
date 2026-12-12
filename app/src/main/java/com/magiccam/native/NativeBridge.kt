@@ -239,6 +239,42 @@ object NativeBridge {
             ?.takeIf { it.isNotBlank() }
     }
 
+    /** Device/runtime facts used only by the default-off model-test harness. */
+    fun superResRuntimeInfoJson(): String? {
+        if (!isLoaded()) return null
+        return runCatching { nativeGetSuperResRuntimeInfo(nativePtr) }
+            .getOrNull()
+            ?.takeIf { it.isNotBlank() }
+    }
+
+    /**
+     * Benchmark a batch on an isolated native engine; this does not mutate the
+     * live capture engine or invoke the capture fallback path.
+     */
+    fun runModelBenchmarkBatchJson(
+        modelDir: String,
+        paramName: String,
+        binName: String,
+        inputBlobName: String,
+        outputBlobName: String,
+        flattenedCases: Array<String>,
+        useGpu: Boolean,
+        scale: Int,
+        tileSize: Int,
+        overlap: Int,
+        numThreads: Int,
+        maxOutputPixels: Long
+    ): String? {
+        if (!isLoaded()) return null
+        return runCatching {
+            nativeRunModelBenchmarkBatch(
+                nativePtr, modelDir, paramName, binName,
+                inputBlobName, outputBlobName, flattenedCases,
+                useGpu, scale, tileSize, overlap, numThreads, maxOutputPixels
+            )
+        }.getOrNull()
+    }
+
     /**
      * Run tiled super-resolution on a stored job's merged image.
      * Returns null on hard failure; otherwise a [SuperResResult].
@@ -401,6 +437,13 @@ object NativeBridge {
         sharpenAmount: Float
     ): Int
     private external fun nativeGetLastError(ptr: Long): String?
+    private external fun nativeGetSuperResRuntimeInfo(ptr: Long): String?
+    private external fun nativeRunModelBenchmarkBatch(
+        ptr: Long, modelDir: String, paramName: String, binName: String,
+        inputBlobName: String, outputBlobName: String, flattenedCases: Array<String>,
+        useGpu: Boolean, scale: Int, tileSize: Int, overlap: Int,
+        numThreads: Int, maxOutputPixels: Long
+    ): String?
     private external fun nativeRunSuperResolution(ptr: Long, jobId: Int): Array<Any>?
     private external fun nativeRunSuperResolutionFile(
         ptr: Long, inputPath: String, outputPath: String, maxOutputPixels: Long,
