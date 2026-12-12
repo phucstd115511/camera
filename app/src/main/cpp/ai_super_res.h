@@ -76,6 +76,61 @@ public:
     virtual std::string lastError() const = 0;
 };
 
+struct SuperResRuntimeInfo {
+    std::string ncnnVersion = "unknown";
+    bool vulkanCompiled = false;
+    int vulkanDeviceCount = 0;
+};
+
+struct SuperResBenchmarkCase {
+    std::string caseId;
+    std::string variant;
+    std::string inputPath;
+    std::string referencePath;
+    std::string modelOutputPath;
+    std::string bicubicOutputPath;
+};
+
+struct SuperResBenchmarkSample {
+    std::string caseId;
+    std::string variant;
+    std::string backend;
+    bool ok = false;
+    int outputWidth = 0;
+    int outputHeight = 0;
+    int tilesProcessed = 0;
+    double totalMs = 0.0;
+    double tileMs = 0.0;
+    double msPerTile = 0.0;
+    double psnrSrDb = -1.0;
+    double ssimSr = -1.0;
+    double psnrBicubicDb = -1.0;
+    double ssimBicubic = -1.0;
+    double deltaPsnrVsBicubicDb = -1.0;
+    std::string error;
+};
+
+struct SuperResBenchmarkBatchResult {
+    bool initialized = false;
+    std::string backend;
+    std::string error;
+    double initMs = 0.0;
+    std::vector<SuperResBenchmarkSample> samples;
+};
+
+// Query build/runtime capabilities for the diagnostic harness.
+SuperResRuntimeInfo getSuperResRuntimeInfo();
+
+// Run a batch against a private temporary engine, isolated from the capture
+// pipeline. Benchmark output is always model-scale (no capture ROI composite),
+// and post-processing is disabled so model quality can be compared to bicubic.
+SuperResBenchmarkBatchResult runSuperResBenchmarkBatch(
+    const std::string& modelDir,
+    const std::string& paramName,
+    const std::string& binName,
+    const std::vector<SuperResBenchmarkCase>& cases,
+    const SuperResConfig& config);
+
 // Factory: create the concrete engine. If NCNN is unavailable, returns a
 // stub engine whose init/process methods report that reason to the caller.
 std::unique_ptr<SuperResEngine> createSuperResEngine();
