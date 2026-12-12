@@ -87,6 +87,7 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 private const val TAG = "MagicCam/CameraX"
+private const val REGISTRY_TAG = "MAGICCAM_REG"
 private const val SR_TAG = "MAGICCAM_SR"
 // Explicit, default-off diagnostics switch. Enable only in a debug build when collecting SR artifacts.
 private const val DEBUG_SR = false
@@ -1849,98 +1850,141 @@ open class CameraEngine(appContext: Context?) {
             return reason
         }
         return withContext(Dispatchers.IO) {
+            if (!SuperResModelRegistry.registryEnabled) {
+                val reason = "SR model registry is disabled"
+                Log.w(REGISTRY_TAG, "model resolution skipped reason=$reason")
+                return@withContext reason
+            }
+            val model = SuperResModelRegistry.defaultModel
+            if (model.verificationStatus != SuperResModelStatus.VERIFIED) {
+                val reason = model.rejectionReason
+                    ?: "model ${model.id} status=${model.verificationStatus.name}"
+                Log.e(REGISTRY_TAG, "model unavailable id=${model.id} status=${model.verificationStatus.name} reason=$reason")
+                return@withContext reason
+            }
             if (srInitialized) {
-                Log.i(SR_TAG, "ensureSuperResInitialized: ok=true backend=already-initialized")
+                Log.i(SR_TAG, "ensureSuperResInitialized: ok=true model=${model.id} backend=already-initialized")
                 return@withContext null
             }
             if (!NativeBridge.isLoaded()) {
                 val reason = "Native library/pipeline is not loaded"
-                Log.e(SR_TAG, "ensureSuperResInitialized: ok=false reason=$reason")
+                Log.e(SR_TAG, "ensureSuperResInitialized: ok=false model=${model.id} reason=$reason")
                 return@withContext reason
             }
-
-            val modelDir = File(ctx.cacheDir, "magiccam_sr")
+            val modelRoot = File(ctx.cacheDir, "magiccam_sr")
+            val modelDir = File(modelRoot, model.id)
             if (!modelDir.isDirectory && !modelDir.mkdirs()) {
                 val reason = "Could not create model cache directory ${modelDir.absolutePath}"
-                Log.e(SR_TAG, "ensureSuperResInitialized: ok=false reason=$reason")
+                Log.e(SR_TAG, "ensureSuperResInitialized: ok=false model=${model.id} reason=$reason")
                 return@withContext reason
             }
 
-            val paramFile = File(modelDir, SuperResModelSpec.PARAM_FILE)
-            val binFile = File(modelDir, SuperResModelSpec.BIN_FILE)
+            Log.i(
+                REGISTRY_TAG,
+                "model selected id=${model.id} status=${model.verificationStatus.name} " +
+                    "tier=${model.tier.name} scale=${model.scale} " +
+                    "recommendedTileSize=${model.recommendedTileSize} " +
+                    "channels=${model.inputChannels}->${model.outputChannels} " +
+                    "normalization=${model.inputNormalization} source=${model.source} " +
+                    "license=${model.license}"
+            )
+            val paramFile = File(modelDir, model.paramFile)
+            val binFile = File(modelDir, model.binFile)
             val initStartNs = System.nanoTime()
             try {
                 val (paramBytes, paramSha) = copyAssetToFile(
-                    assetPath = "magiccam_sr/${SuperResModelSpec.PARAM_FILE}",
+                    assetPath = model.paramAssetPath,
                     dest = paramFile,
-                    expectedSizeHintBytes = SuperResModelSpec.PARAM_SIZE_HINT_BYTES,
-                    expectedSha256 = SuperResModelSpec.PARAM_SHA256,
-                    expectedMagic = SuperResModelSpec.PARAM_MAGIC
+                    expectedSizeHintBytes = model.paramSizeHintBytes,
+                    expectedSha256 = model.paramSha256,
+                    expectedMagic = model.paramMagic
                 )
                 val (binBytes, binSha) = copyAssetToFile(
-                    assetPath = "magiccam_sr/${SuperResModelSpec.BIN_FILE}",
+                    assetPath = model.binAssetPath,
                     dest = binFile,
-                    expectedSizeHintBytes = SuperResModelSpec.BIN_SIZE_HINT_BYTES,
-                    expectedSha256 = SuperResModelSpec.BIN_SHA256
+                    expectedSizeHintBytes = model.binSizeHintBytes,
+                    expectedSha256 = model.binSha256
                 )
                 Log.i(
                     SR_TAG,
-                    "model assets ready " +
-                        "param=${SuperResModelSpec.PARAM_FILE}[expectedSizeBytes=${SuperResModelSpec.PARAM_SIZE_HINT_BYTES} " +
-                        "actualSizeBytes=$paramBytes expectedSha256=${SuperResModelSpec.PARAM_SHA256} " +
-                        "actualSha256=$paramSha magic=${SuperResModelSpec.PARAM_MAGIC}]; " +
-                        "bin=${SuperResModelSpec.BIN_FILE}[expectedSizeBytes=${SuperResModelSpec.BIN_SIZE_HINT_BYTES} " +
-                        "actualSizeBytes=$binBytes expectedSha256=${SuperResModelSpec.BIN_SHA256} actualSha256=$binSha]"
+                    "model assets ready id=${model.id} " +
+                        "param=${model.paramFile}[expectedSizeBytes=${model.paramSizeHintBytes} " +
+                        "actualSizeBytes=$paramBytes expectedSha256=${model.paramSha256} " +
+                        "actualSha256=$paramSha magic=${model.paramMagic}]; " +
+                        "bin=${model.binFile}[expectedSizeBytes=${model.binSizeHintBytes} " +
+                        "actualSizeBytes=$binBytes expectedSha256=${model.binSha256} actualSha256=$binSha]"
                 )
 
                 fun initialize(useGpu: Boolean): Boolean = NativeBridge.initSuperRes(
                     modelDir = modelDir.absolutePath,
-                    paramName = SuperResModelSpec.PARAM_FILE,
-                    binName = SuperResModelSpec.BIN_FILE,
-                    inputBlobName = SuperResModelSpec.INPUT_BLOB,
-                    outputBlobName = SuperResModelSpec.OUTPUT_BLOB,
-                    scale = SuperResModelSpec.SCALE,
-                    tileSize = SuperResModelSpec.TILE_SIZE,
-                    overlap = SuperResModelSpec.OVERLAP,
-                    numThreads = SuperResModelSpec.NUM_THREADS,
+                    paramName = model.paramFile,
+                    binName = model.binFile,
+                    inputBlobName = model.inputBlob,
+                    outputBlobName = model.outputBlob,
+                    scale = model.scale,
+                    tileSize = model.tileSize,
+                    overlap = model.overlap,
+                    numThreads = model.numThreads,
                     useGpu = useGpu,
-                    maxOutputPixels = SuperResModelSpec.MAX_OUTPUT_PIXELS,
-                    claheClip = SuperResModelSpec.CLAHE_CLIP,
-                    claheGrid = SuperResModelSpec.CLAHE_GRID,
-                    sharpenAmount = SuperResModelSpec.SHARPEN_AMOUNT
+                    maxOutputPixels = model.maxOutputPixels,
+                    claheClip = model.claheClip,
+                    claheGrid = model.claheGrid,
+                    sharpenAmount = model.sharpenAmount
                 )
 
-                if (initialize(SuperResModelSpec.USE_GPU)) {
+                if (initialize(model.useGpu)) {
                     srInitialized = true
                     Log.i(
+                        REGISTRY_TAG,
+                        "model verified id=${model.id} status=${model.verificationStatus.name} " +
+                            "selfTest=passed param=${model.paramAssetPath} bin=${model.binAssetPath}"
+                    )
+                    val requestedBackend = if (model.useGpu) "vulkan-requested" else "cpu"
+                    Log.i(
                         SR_TAG,
-                        "ensureSuperResInitialized: ok=true backend=vulkan-requested " +
-                            "selfTest=64x64->${64 * SuperResModelSpec.SCALE}x${64 * SuperResModelSpec.SCALE} passed " +
-                            "scale=${SuperResModelSpec.SCALE} tile=${SuperResModelSpec.TILE_SIZE} " +
-                            "overlap=${SuperResModelSpec.OVERLAP} " +
+                        "ensureSuperResInitialized: ok=true model=${model.id} backend=$requestedBackend " +
+                            "selfTest=64x64->${64 * model.scale}x${64 * model.scale} passed " +
+                            "scale=${model.scale} tile=${model.tileSize} overlap=${model.overlap} " +
                             "elapsedMs=${(System.nanoTime() - initStartNs) / 1_000_000L}"
                     )
                     null
                 } else {
-                    val gpuFailure = NativeBridge.lastSuperResError()
-                        ?: "Vulkan-requested NCNN initialization failed without details"
-                    Log.w(SR_TAG, "Vulkan init failed: $gpuFailure; retrying NCNN initialization on CPU")
-                    if (initialize(useGpu = false)) {
+                    val primaryFailure = NativeBridge.lastSuperResError()
+                        ?: "${if (model.useGpu) "Vulkan" else "CPU"}-requested NCNN initialization failed without details"
+                    if (model.useGpu) {
+                        Log.w(SR_TAG, "Vulkan init failed: $primaryFailure; retrying NCNN initialization on CPU")
+                    }
+                    if (model.useGpu && initialize(useGpu = false)) {
                         srInitialized = true
+                        Log.i(
+                            REGISTRY_TAG,
+                            "model verified id=${model.id} status=${model.verificationStatus.name} " +
+                                "selfTest=passed backend=cpu-fallback"
+                        )
                         Log.w(
                             SR_TAG,
-                            "ensureSuperResInitialized: ok=true backend=cpu fallbackFrom=vulkan " +
-                                "selfTest=64x64->${64 * SuperResModelSpec.SCALE}x${64 * SuperResModelSpec.SCALE} passed; " +
-                                "scale=${SuperResModelSpec.SCALE} " +
+                            "ensureSuperResInitialized: ok=true model=${model.id} backend=cpu fallbackFrom=vulkan " +
+                                "selfTest=64x64->${64 * model.scale}x${64 * model.scale} passed; " +
+                                "scale=${model.scale} tile=${model.tileSize} overlap=${model.overlap} " +
                                 "elapsedMs=${(System.nanoTime() - initStartNs) / 1_000_000L}"
                         )
                         null
                     } else {
-                        val cpuFailure = NativeBridge.lastSuperResError()
-                            ?: "CPU NCNN initialization failed without details"
                         srInitialized = false
-                        val reason = "Vulkan initialization failed: $gpuFailure; CPU initialization failed: $cpuFailure"
-                        Log.e(SR_TAG, "ensureSuperResInitialized: ok=false reason=$reason")
+                        val reason = if (model.useGpu) {
+                            val cpuFailure = NativeBridge.lastSuperResError()
+                                ?: "CPU NCNN initialization failed without details"
+                            "Vulkan initialization failed: $primaryFailure; CPU initialization failed: $cpuFailure"
+                        } else {
+                            "CPU initialization failed: $primaryFailure"
+                        }
+                        val rejected = SuperResModelRegistry.reject(model.id, reason)
+                        Log.e(
+                            REGISTRY_TAG,
+                            "model rejected id=${rejected.id} status=${rejected.verificationStatus.name} " +
+                                "reason=${rejected.rejectionReason}"
+                        )
+                        Log.e(SR_TAG, "ensureSuperResInitialized: ok=false model=${model.id} reason=$reason")
                         reason
                     }
                 }
@@ -1955,12 +1999,26 @@ open class CameraEngine(appContext: Context?) {
                 srInitialized = false
                 val reason = "Model asset copy/verification or NCNN initialization failed: " +
                     (error.message ?: error.javaClass.simpleName)
+                val rejected = SuperResModelRegistry.reject(model.id, reason)
+                Log.e(
+                    REGISTRY_TAG,
+                    "model rejected id=${rejected.id} status=${rejected.verificationStatus.name} " +
+                        "reason=${rejected.rejectionReason}",
+                    error
+                )
                 Log.e(SR_TAG, "ensureSuperResInitialized: ok=false reason=$reason", error)
                 reason
             } catch (error: Throwable) {
                 srInitialized = false
                 val reason = "Model initialization failed with ${error.javaClass.simpleName}: " +
                     (error.message ?: "no detail")
+                val rejected = SuperResModelRegistry.reject(model.id, reason)
+                Log.e(
+                    REGISTRY_TAG,
+                    "model rejected id=${rejected.id} status=${rejected.verificationStatus.name} " +
+                        "reason=${rejected.rejectionReason}",
+                    error
+                )
                 Log.e(SR_TAG, "ensureSuperResInitialized: ok=false reason=$reason", error)
                 reason
             }
@@ -2011,20 +2069,20 @@ open class CameraEngine(appContext: Context?) {
 
                 val sizeMatches = copiedBytes == expectedSizeHintBytes
                 val hashMatches = actualSha256.equals(expectedSha256, ignoreCase = true)
-                if (!sizeMatches || !hashMatches) {
-                    Log.w(
-                        SR_TAG,
-                        "model asset reference differs asset=$assetPath " +
-                            "expectedSizeBytes=$expectedSizeHintBytes actualSizeBytes=$copiedBytes " +
-                            "expectedSha256=$expectedSha256 actualSha256=$actualSha256; " +
-                            "continuing to NCNN magic/load/self-test checks"
-                    )
-                }
                 check(!requireNonEmpty || copiedBytes > 0L) {
-                    "empty model asset"
+                    "empty model asset: $assetPath"
+                }
+                check(sizeMatches) {
+                    "model asset size mismatch asset=$assetPath " +
+                        "expected=$expectedSizeHintBytes actual=$copiedBytes"
+                }
+                check(hashMatches) {
+                    "model asset SHA-256 mismatch asset=$assetPath " +
+                        "expected=$expectedSha256 actual=$actualSha256"
                 }
                 check(expectedMagic == null || actualMagic == expectedMagic) {
-                    "NCNN param magic mismatch"
+                    "NCNN param magic mismatch asset=$assetPath " +
+                        "expected=$expectedMagic actual=$actualMagic"
                 }
 
                 // Never reuse an older cached asset. Replace it with the bytes
@@ -2285,6 +2343,7 @@ open class CameraEngine(appContext: Context?) {
         zoomRatioAtCapture: Float
     ): CaptureImageEnhancement {
         val startNs = System.nanoTime()
+        val model = SuperResModelRegistry.defaultModel
         val modelTestZoom = if (BuildConfig.DEBUG && SuperResModelSpec.DEBUG_MODEL_TEST) {
             modelTestZoomLabel(zoomRatioAtCapture)
         } else {
@@ -2320,6 +2379,16 @@ open class CameraEngine(appContext: Context?) {
             )
         }
 
+        if (!SuperResModelRegistry.registryEnabled) {
+            val reason = "SR model registry is disabled"
+            Log.w(REGISTRY_TAG, "SR capture skipped reason=$reason")
+            return failed(reason)
+        }
+        if (model.verificationStatus != SuperResModelStatus.VERIFIED) {
+            val reason = model.rejectionReason
+                ?: "model ${model.id} status=${model.verificationStatus.name}"
+            return failed(reason)
+        }
         if (!NativeBridge.isLoaded()) {
             srInitialized = false
             return failed("Native library/pipeline is not loaded")
@@ -2391,7 +2460,7 @@ open class CameraEngine(appContext: Context?) {
             NativeBridge.runSuperResolutionFile(
                 inputPath = sourcePath,
                 outputPath = outputFile!!.absolutePath,
-                maxOutputPixels = SuperResModelSpec.CAPTURE_ROI_MAX_OUTPUT_PIXELS,
+                maxOutputPixels = model.captureRoiMaxOutputPixels,
                 debugSr = debugSr,
                 debugDirectory = debugDirectory?.absolutePath.orEmpty(),
                 zoomRatio = zoomRatioAtCapture
@@ -2432,7 +2501,7 @@ open class CameraEngine(appContext: Context?) {
                 "modelOutput=${result.modelOutputWidth}x${result.modelOutputHeight} " +
                 "fileOutput=${result.fileOutputWidth}x${result.fileOutputHeight} " +
                 "jpegBounds=${savedDimensions?.first}x${savedDimensions?.second} " +
-                "scale=${SuperResModelSpec.SCALE} tiles=${result.tilesProcessed} " +
+                "model=${model.id} scale=${model.scale} tiles=${result.tilesProcessed} " +
                 "tileMs=${"%.3f".format(result.tileMs)} encodeMs=${"%.3f".format(result.encodeMs)} " +
                 "nativeTotalMs=${"%.3f".format(result.totalMs)} " +
                 "wallMs=${elapsedDisplayMs(startNs)} backend=${result.backend} " +

@@ -19,6 +19,7 @@ import com.magiccam.BuildConfig
 import com.magiccam.native.NativeBridge
 import java.io.File
 import java.io.FileOutputStream
+import java.security.MessageDigest
 import java.util.Locale
 import java.util.Random
 import java.util.concurrent.atomic.AtomicBoolean
@@ -31,19 +32,18 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * Default-off, on-device baseline harness. It uses the current single configured
- * model only; model registry work is intentionally deferred to the next stage.
+ * Default-off, on-device baseline harness. It iterates the packaged model registry;
+ * the registry currently contains only the verified Real-ESRGAN x4v3 model.
  */
 internal object DebugModelTestHarness {
     private const val TAG = "MAGICCAM_SR"
+    private const val REGISTRY_TAG = "MAGICCAM_REG"
     private const val TRUTH_SIZE = 1024
-    private const val DOWNSAMPLE_FACTOR = 4
-    private const val INPUT_SIZE = TRUTH_SIZE / DOWNSAMPLE_FACTOR
     private const val JPEG_QUALITY = 80
     private val started = AtomicBoolean(false)
 
     private val csvColumns = listOf(
-        "modelId", "architecture", "tileSize", "backendRequested", "backendActual", "scene", "variant",
+        "modelId", "architecture", "tileSize", "scale", "backendRequested", "backendActual", "scene", "variant",
         "ok", "outputWidth", "outputHeight", "psnrSrDb", "ssimSrLuma11", "psnrBicubicDb", "ssimBicubicLuma11",
         "deltaPsnrVsBicubicDb", "tileMs", "tilesProcessed", "msPerTile",
         "initMs", "batchWallMs", "peakProcessPssKb", "peakDeltaPssKb",
@@ -77,6 +77,7 @@ internal object DebugModelTestHarness {
     /** Called on an IO worker after a completed capture, only when enabled. */
     fun runOnce(context: Context) {
         if (!BuildConfig.DEBUG || !SuperResModelSpec.DEBUG_MODEL_TEST ||
+            !SuperResModelRegistry.registryEnabled ||
             !started.compareAndSet(false, true)
         ) return
 
@@ -86,6 +87,11 @@ internal object DebugModelTestHarness {
         val sessionDir = File(reportRoot, sessionId)
         val rows = JSONArray()
         val backendReports = JSONArray()
+        val registryEntries = SuperResModelRegistry.models
+        val registryModels = registryEntries.filter {
+            it.verificationStatus == SuperResModelStatus.VERIFIED
+        }
+        val defaultModel = SuperResModelRegistry.defaultModel
         val initialBatteryTempC = batteryTemperatureC(context)
         val runtimeInfo = parseJson(NativeBridge.superResRuntimeInfoJson())
         val activityManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
@@ -110,25 +116,23 @@ internal object DebugModelTestHarness {
             .put("syntheticTest", JSONObject()
                 .put("referenceWidthPx", TRUTH_SIZE)
                 .put("referenceHeightPx", TRUTH_SIZE)
-                .put("inputWidthPx", INPUT_SIZE)
-                .put("inputHeightPx", INPUT_SIZE)
-                .put("downsampleFactor", DOWNSAMPLE_FACTOR)
+                .put("inputDimensions", "reference dimensions divided by the registered model scale")
+                .put("downsample", "exact model.scale x model.scale pixel area average")
                 .put("jpegQuality", JPEG_QUALITY))
-            .put("model", JSONObject()
-                .put("id", currentModelId())
-                .put("architecture", "SRVGGNet compact (current configured baseline)")
-                .put("availabilityScope", "only the model currently configured in SuperResModelSpec; no registry exists yet")
-                .put("paramFile", SuperResModelSpec.PARAM_FILE)
-                .put("binFile", SuperResModelSpec.BIN_FILE)
-                .put("scale", SuperResModelSpec.SCALE)
-                .put("tileSize", SuperResModelSpec.TILE_SIZE)
-                .put("overlap", SuperResModelSpec.OVERLAP)
+            .put("model", modelMetadata(defaultModel)
                 .put("postProcessing", "disabled for model-capacity PSNR/SSIM measurement"))
+            .put("modelRegistry", JSONObject()
+                .put("registryEnabled", SuperResModelRegistry.registryEnabled)
+                .put("defaultModelId", defaultModel.id)
+                .put("modelCount", registryEntries.size)
+                .put("verifiedModelCount", registryModels.size)
+                .put("models", JSONArray(registryEntries.map(::modelMetadata)))
+                .put("benchmarkScope", "all VERIFIED packaged entries in SuperResModelRegistry"))
             .put("metricsDefinition", JSONObject()
                 .put("psnr", "RGB 8-bit PSNR against generated high-resolution reference")
                 .put("ssim", "11x11 Gaussian-window SSIM on luma, sigma=1.5")
-                .put("bicubic", "OpenCV INTER_CUBIC from the 4x-downsampled input")
-                .put("downsample", "exact 4x4 pixel area average; equivalent to INTER_AREA at integer factor 4")
+                .put("bicubic", "OpenCV INTER_CUBIC from the input generated for each registered model scale")
+                .put("downsample", "exact model.scale by model.scale pixel area average")
                 .put("psnrGain", "deltaPsnrVsBicubicDb = SR PSNR minus bicubic PSNR; positive values favor SR on this synthetic reference")
                 .put("memory", "sampled process PSS and native heap; GPU-driver allocations may not be included"))
 
@@ -151,117 +155,154 @@ internal object DebugModelTestHarness {
                 "could not create model-test report directory"
             }
             writeJson(File(sessionDir, "device.json"), device)
-            val scenes = generateSyntheticScenes(File(sessionDir, "synthetic"))
-            val modelDir = File(context.cacheDir, "magiccam_sr")
-            prepareBundledModelFiles(context, modelDir)
-            val benchmarkInputs = buildBenchmarkInputs(scenes, File(sessionDir, "outputs"))
-
-            listOf(true to "vulkan", false to "cpu").forEach { (useGpu, backendName) ->
-                val flatCases = flattenCases(benchmarkInputs, backendName)
-                val temperatureBeforeC = batteryTemperatureC(context)
-                val sampler = PssSampler().also(PssSampler::start)
-                val batchStartNs = System.nanoTime()
-                val nativeJson = try {
-                    NativeBridge.runModelBenchmarkBatchJson(
-                        modelDir = modelDir.absolutePath,
-                        paramName = SuperResModelSpec.PARAM_FILE,
-                        binName = SuperResModelSpec.BIN_FILE,
-                        inputBlobName = SuperResModelSpec.INPUT_BLOB,
-                        outputBlobName = SuperResModelSpec.OUTPUT_BLOB,
-                        flattenedCases = flatCases,
-                        useGpu = useGpu,
-                        scale = SuperResModelSpec.SCALE,
-                        tileSize = SuperResModelSpec.TILE_SIZE,
-                        overlap = SuperResModelSpec.OVERLAP,
-                        numThreads = SuperResModelSpec.NUM_THREADS,
-                        maxOutputPixels = SuperResModelSpec.MAX_OUTPUT_PIXELS
-                    )
+            check(registryModels.isNotEmpty()) { "no VERIFIED super-resolution models are registered" }
+            val scenesByModel = registryModels.associate { model ->
+                model.id to generateSyntheticScenes(
+                    directory = File(File(sessionDir, "synthetic"), model.id),
+                    scale = model.scale
+                )
+            }
+            val modelCacheRoot = File(context.cacheDir, "magiccam_sr")
+            for (model in registryModels) {
+                val scenes = scenesByModel.getValue(model.id)
+                val modelDir = File(modelCacheRoot, model.id)
+                try {
+                    prepareBundledModelFiles(context, model, modelDir)
                 } catch (error: Throwable) {
-                    Log.e(TAG, "MODEL_TEST native batch threw backend=$backendName", error)
-                    null
+                    val reason = "benchmark asset validation failed: " +
+                        (error.message ?: error.javaClass.simpleName)
+                    val rejected = SuperResModelRegistry.reject(model.id, reason)
+                    Log.e(
+                        REGISTRY_TAG,
+                        "model rejected id=${rejected.id} status=${rejected.verificationStatus.name} " +
+                            "reason=${rejected.rejectionReason}",
+                        error
+                    )
+                    throw error
                 }
-                val batchWallMs = (System.nanoTime() - batchStartNs) / 1_000_000.0
-                val memory = sampler.finish()
-                val temperatureAfterC = batteryTemperatureC(context)
-                val nativeResult = parseJson(nativeJson)
-                val initialized = nativeResult?.optBoolean("initialized", false) ?: false
-                val backendError = when {
-                    nativeResult == null && nativeJson.isNullOrBlank() -> "native benchmark returned no report"
-                    nativeResult == null -> "native benchmark returned malformed JSON"
-                    else -> nativeResult.optString("error").takeIf(String::isNotBlank).orEmpty()
-                }
-                val initMs = nativeResult?.optDouble("initMs", Double.NaN) ?: Double.NaN
-                val samples = nativeResult?.optJSONArray("samples")
-                val rowsBefore = rows.length()
-                if (samples != null && samples.length() > 0) {
-                    for (index in 0 until samples.length()) {
-                        val sample = samples.optJSONObject(index) ?: continue
-                        val row = benchmarkRow(
-                            sample = sample,
+                val benchmarkInputs = buildBenchmarkInputs(
+                    scenes = scenes,
+                    outputRoot = File(File(sessionDir, "outputs"), model.id),
+                    model = model
+                )
+
+                listOf(true to "vulkan", false to "cpu").forEach { (useGpu, backendName) ->
+                    val flatCases = flattenCases(benchmarkInputs, backendName)
+                    val temperatureBeforeC = batteryTemperatureC(context)
+                    val sampler = PssSampler().also(PssSampler::start)
+                    val batchStartNs = System.nanoTime()
+                    val nativeJson = try {
+                        NativeBridge.runModelBenchmarkBatchJson(
+                            modelDir = modelDir.absolutePath,
+                            paramName = model.paramFile,
+                            binName = model.binFile,
+                            inputBlobName = model.inputBlob,
+                            outputBlobName = model.outputBlob,
+                            flattenedCases = flatCases,
+                            useGpu = useGpu,
+                            scale = model.scale,
+                            tileSize = model.tileSize,
+                            overlap = model.overlap,
+                            numThreads = model.numThreads,
+                            maxOutputPixels = model.maxOutputPixels
+                        )
+                    } catch (error: Throwable) {
+                        Log.e(TAG, "MODEL_TEST native batch threw model=${model.id} backend=$backendName", error)
+                        null
+                    }
+                    val batchWallMs = (System.nanoTime() - batchStartNs) / 1_000_000.0
+                    val memory = sampler.finish()
+                    val temperatureAfterC = batteryTemperatureC(context)
+                    val nativeResult = parseJson(nativeJson)
+                    val initialized = nativeResult?.optBoolean("initialized", false) ?: false
+                    val backendError = when {
+                        nativeResult == null && nativeJson.isNullOrBlank() -> "native benchmark returned no report"
+                        nativeResult == null -> "native benchmark returned malformed JSON"
+                        else -> nativeResult.optString("error").takeIf(String::isNotBlank).orEmpty()
+                    }
+                    val initMs = nativeResult?.optDouble("initMs", Double.NaN) ?: Double.NaN
+                    val samples = nativeResult?.optJSONArray("samples")
+                    val rowsBefore = rows.length()
+                    if (samples != null && samples.length() > 0) {
+                        for (index in 0 until samples.length()) {
+                            val sample = samples.optJSONObject(index) ?: continue
+                            val row = benchmarkRow(
+                                model = model,
+                                sample = sample,
+                                backendRequested = backendName,
+                                initialized = initialized,
+                                initMs = initMs,
+                                batchWallMs = batchWallMs,
+                                memory = memory,
+                                temperatureBeforeC = temperatureBeforeC,
+                                temperatureAfterC = temperatureAfterC
+                            )
+                            rows.put(row)
+                            Log.i(
+                                TAG,
+                                "MODEL_TEST sample model=${model.id} " +
+                                    "backendRequested=$backendName backendActual=${row.optString("backendActual")} " +
+                                    "scene=${row.optString("scene")} variant=${row.optString("variant")} " +
+                                    "ok=${row.optBoolean("ok")} PSNR_SR_dB=${formatJsonNumber(row, "psnrSrDb")} " +
+                                    "SSIM_SR=${formatJsonNumber(row, "ssimSrLuma11")} " +
+                                    "PSNR_bicubic_dB=${formatJsonNumber(row, "psnrBicubicDb")} " +
+                                    "beatsBicubic_dB=${formatJsonNumber(row, "deltaPsnrVsBicubicDb")} " +
+                                    "msPerTile=${formatJsonNumber(row, "msPerTile")} " +
+                                    "peakPssKb=${row.optLong("peakProcessPssKb", -1L)} " +
+                                    "batteryTempBeforeC=${formatJsonNumber(row, "batteryTempBeforeC")} " +
+                                    "batteryTempAfterC=${formatJsonNumber(row, "batteryTempAfterC")} " +
+                                    "reason=${row.optString("error")}"
+                            )
+                        }
+                    }
+                    if (rows.length() == rowsBefore) {
+                        rows.put(failedRow(
+                            model = model,
                             backendRequested = backendName,
-                            initialized = initialized,
+                            error = backendError.ifBlank {
+                                if (!initialized) "backend initialization failed" else "native benchmark returned no samples"
+                            },
                             initMs = initMs,
                             batchWallMs = batchWallMs,
                             memory = memory,
                             temperatureBeforeC = temperatureBeforeC,
                             temperatureAfterC = temperatureAfterC
-                        )
-                        rows.put(row)
-                        Log.i(
-                            TAG,
-                            "MODEL_TEST sample model=${currentModelId()} " +
-                                "backendRequested=$backendName backendActual=${row.optString("backendActual")} " +
-                                "scene=${row.optString("scene")} variant=${row.optString("variant")} " +
-                                "ok=${row.optBoolean("ok")} PSNR_SR_dB=${formatJsonNumber(row, "psnrSrDb")} " +
-                                "SSIM_SR=${formatJsonNumber(row, "ssimSrLuma11")} " +
-                                "PSNR_bicubic_dB=${formatJsonNumber(row, "psnrBicubicDb")} " +
-                                "beatsBicubic_dB=${formatJsonNumber(row, "deltaPsnrVsBicubicDb")} " +
-                                "msPerTile=${formatJsonNumber(row, "msPerTile")} " +
-                                "peakPssKb=${row.optLong("peakProcessPssKb", -1L)} " +
-                                "batteryTempBeforeC=${formatJsonNumber(row, "batteryTempBeforeC")} " +
-                                "batteryTempAfterC=${formatJsonNumber(row, "batteryTempAfterC")} " +
-                                "reason=${row.optString("error")}"
-                        )
+                        ))
                     }
+                    val backendReport = JSONObject()
+                        .put("modelId", model.id)
+                        .put("backendRequested", backendName)
+                        .put("initialized", initialized)
+                        .put("error", backendError)
+                        .put("initMs", finiteOrNull(initMs))
+                        .put("batchWallMs", batchWallMs)
+                        .put("peakProcessPssKb", memory.peakPssKb)
+                        .put("peakDeltaPssKb", memory.peakDeltaPssKb)
+                        .put("peakNativeHeapBytes", memory.peakNativeHeapBytes)
+                        .put("batteryTempBeforeC", temperatureBeforeC ?: JSONObject.NULL)
+                        .put("batteryTempAfterC", temperatureAfterC ?: JSONObject.NULL)
+                    backendReports.put(backendReport)
+                    Log.i(
+                        TAG,
+                        "MODEL_TEST backend completed model=${model.id} requested=$backendName initialized=$initialized " +
+                            "initMs=${formatNullable(initMs.takeIf(Double::isFinite))} " +
+                            "wallMs=${String.format(Locale.US, "%.2f", batchWallMs)} " +
+                            "peakPssKb=${memory.peakPssKb} peakDeltaPssKb=${memory.peakDeltaPssKb} " +
+                            "peakNativeHeapBytes=${memory.peakNativeHeapBytes} " +
+                            "batteryTempBeforeC=${formatNullable(temperatureBeforeC)} " +
+                            "batteryTempAfterC=${formatNullable(temperatureAfterC)} " +
+                            "reason=$backendError"
+                    )
                 }
-                if (rows.length() == rowsBefore) {
-                    rows.put(failedRow(
-                        backendRequested = backendName,
-                        error = backendError.ifBlank {
-                            if (!initialized) "backend initialization failed" else "native benchmark returned no samples"
-                        },
-                        initMs = initMs,
-                        batchWallMs = batchWallMs,
-                        memory = memory,
-                        temperatureBeforeC = temperatureBeforeC,
-                        temperatureAfterC = temperatureAfterC
-                    ))
-                }
-                val backendReport = JSONObject()
-                    .put("backendRequested", backendName)
-                    .put("initialized", initialized)
-                    .put("error", backendError)
-                    .put("initMs", finiteOrNull(initMs))
-                    .put("batchWallMs", batchWallMs)
-                    .put("peakProcessPssKb", memory.peakPssKb)
-                    .put("peakDeltaPssKb", memory.peakDeltaPssKb)
-                    .put("peakNativeHeapBytes", memory.peakNativeHeapBytes)
-                    .put("batteryTempBeforeC", temperatureBeforeC ?: JSONObject.NULL)
-                    .put("batteryTempAfterC", temperatureAfterC ?: JSONObject.NULL)
-                backendReports.put(backendReport)
-                Log.i(
-                    TAG,
-                    "MODEL_TEST backend completed requested=$backendName initialized=$initialized " +
-                        "initMs=${formatNullable(initMs.takeIf(Double::isFinite))} " +
-                        "wallMs=${String.format(Locale.US, "%.2f", batchWallMs)} " +
-                        "peakPssKb=${memory.peakPssKb} peakDeltaPssKb=${memory.peakDeltaPssKb} " +
-                        "peakNativeHeapBytes=${memory.peakNativeHeapBytes} " +
-                        "batteryTempBeforeC=${formatNullable(temperatureBeforeC)} " +
-                        "batteryTempAfterC=${formatNullable(temperatureAfterC)} " +
-                        "reason=$backendError"
-                )
             }
-            report.put("syntheticScenes", JSONArray(scenes.map { it.id }))
+            report.put("syntheticScenes", JSONArray(scenesByModel[defaultModel.id].orEmpty().map { it.id }))
+            report.put("syntheticScenesByModel", JSONArray(registryModels.map { model ->
+                JSONObject()
+                    .put("modelId", model.id)
+                    .put("downsampleFactor", model.scale)
+                    .put("sceneIds", JSONArray(scenesByModel.getValue(model.id).map { it.id }))
+            }))
+            report.put("modelsBenchmarked", JSONArray(registryModels.map { it.id }))
             report.put("backendRuns", backendReports)
             report.put("samples", rows)
             report.put("sessionDirectory", sessionDir.absolutePath)
@@ -271,7 +312,7 @@ internal object DebugModelTestHarness {
                 TAG,
                 "MODEL_TEST report saved json=${File(sessionDir, "model_report.json").absolutePath} " +
                     "csv=${File(sessionDir, "model_report.csv").absolutePath} " +
-                    "samples=${rows.length()} model=${currentModelId()}"
+                    "samples=${rows.length()} models=${registryModels.joinToString { it.id }}"
             )
         } catch (error: Throwable) {
             Log.e(TAG, "MODEL_TEST harness failed; capture path is unaffected", error)
@@ -289,29 +330,109 @@ internal object DebugModelTestHarness {
         }
     }
 
-    private fun currentModelId(): String =
-        SuperResModelSpec.BIN_FILE.removeSuffix(".bin")
+    private fun modelMetadata(model: SuperResModelDescriptor): JSONObject = JSONObject()
+        .put("id", model.id)
+        .put("displayName", model.displayName)
+        .put("architecture", model.architecture)
+        .put("assetDirectory", model.assetDirectory)
+        .put("paramAssetPath", model.paramAssetPath)
+        .put("binAssetPath", model.binAssetPath)
+        .put("paramFile", model.paramFile)
+        .put("binFile", model.binFile)
+        .put("inputBlob", model.inputBlob)
+        .put("outputBlob", model.outputBlob)
+        .put("inputChannels", model.inputChannels)
+        .put("outputChannels", model.outputChannels)
+        .put("inputColorOrder", model.inputColorOrder)
+        .put("outputColorOrder", model.outputColorOrder)
+        .put("inputNormalization", model.inputNormalization)
+        .put("outputNormalization", model.outputNormalization)
+        .put("license", model.license)
+        .put("licenseAssetPaths", JSONArray(model.licenseAssetPaths))
+        .put("source", model.source)
+        .put("verificationStatus", model.verificationStatus.name)
+        .put("rejectionReason", model.rejectionReason ?: JSONObject.NULL)
+        .put("tier", model.tier.name)
+        .put("paramMagic", model.paramMagic)
+        .put("paramSizeHintBytes", model.paramSizeHintBytes)
+        .put("binSizeHintBytes", model.binSizeHintBytes)
+        .put("paramSha256", model.paramSha256)
+        .put("binSha256", model.binSha256)
+        .put("scale", model.scale)
+        .put("benchmarkInputWidthPx", TRUTH_SIZE / model.scale)
+        .put("benchmarkInputHeightPx", TRUTH_SIZE / model.scale)
+        .put("downsampleFactor", model.scale)
+        .put("tileSize", model.tileSize)
+        .put("recommendedTileSize", model.recommendedTileSize)
+        .put("overlap", model.overlap)
+        .put("numThreads", model.numThreads)
+        .put("useGpuByDefault", model.useGpu)
 
-    private fun prepareBundledModelFiles(context: Context, modelDir: File) {
+    private fun prepareBundledModelFiles(
+        context: Context,
+        model: SuperResModelDescriptor,
+        modelDir: File
+    ) {
         check(modelDir.mkdirs() || modelDir.isDirectory) {
             "could not create model-test cache directory: ${modelDir.absolutePath}"
         }
-        val paramFile = File(modelDir, SuperResModelSpec.PARAM_FILE)
-        val binFile = File(modelDir, SuperResModelSpec.BIN_FILE)
-        val cachedMagic = runCatching {
-            paramFile.bufferedReader(Charsets.US_ASCII).use { it.readLine()?.trim().orEmpty() }
-        }.getOrNull()
-        if (!paramFile.isFile || paramFile.length() <= 0L || cachedMagic != SuperResModelSpec.PARAM_MAGIC) {
-            copyBundledAsset(context, "magiccam_sr/${SuperResModelSpec.PARAM_FILE}", paramFile)
+        val paramFile = File(modelDir, model.paramFile)
+        val binFile = File(modelDir, model.binFile)
+        if (assetMismatch(paramFile, model.paramSizeHintBytes, model.paramSha256, model.paramMagic) != null) {
+            copyBundledAsset(context, model.paramAssetPath, paramFile)
         }
-        if (!binFile.isFile || binFile.length() <= 0L) {
-            copyBundledAsset(context, "magiccam_sr/${SuperResModelSpec.BIN_FILE}", binFile)
+        if (assetMismatch(binFile, model.binSizeHintBytes, model.binSha256) != null) {
+            copyBundledAsset(context, model.binAssetPath, binFile)
         }
-        val actualMagic = runCatching {
-            paramFile.bufferedReader(Charsets.US_ASCII).use { it.readLine()?.trim().orEmpty() }
-        }.getOrDefault("unreadable")
-        check(actualMagic == SuperResModelSpec.PARAM_MAGIC) {
-            "model-test NCNN param magic mismatch: expected=${SuperResModelSpec.PARAM_MAGIC} actual=$actualMagic"
+        val paramMismatch = assetMismatch(
+            paramFile, model.paramSizeHintBytes, model.paramSha256, model.paramMagic
+        )
+        check(paramMismatch == null) {
+            "model-test param verification failed model=${model.id}: $paramMismatch"
+        }
+        val binMismatch = assetMismatch(binFile, model.binSizeHintBytes, model.binSha256)
+        check(binMismatch == null) {
+            "model-test bin verification failed model=${model.id}: $binMismatch"
+        }
+    }
+
+    private fun assetMismatch(
+        file: File,
+        expectedSizeBytes: Long,
+        expectedSha256: String,
+        expectedMagic: String? = null
+    ): String? {
+        if (!file.isFile) return "missing file ${file.name}"
+        if (file.length() != expectedSizeBytes) {
+            return "size mismatch expected=$expectedSizeBytes actual=${file.length()}"
+        }
+        val actualSha256 = sha256File(file)
+        if (!actualSha256.equals(expectedSha256, ignoreCase = true)) {
+            return "SHA-256 mismatch expected=$expectedSha256 actual=$actualSha256"
+        }
+        if (expectedMagic != null) {
+            val actualMagic = runCatching {
+                file.bufferedReader(Charsets.US_ASCII).use { it.readLine()?.trim().orEmpty() }
+            }.getOrElse { return "could not read NCNN param magic: ${it.message}" }
+            if (actualMagic != expectedMagic) {
+                return "NCNN param magic mismatch expected=$expectedMagic actual=$actualMagic"
+            }
+        }
+        return null
+    }
+
+    private fun sha256File(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buffer = ByteArray(32 * 1024)
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                if (read > 0) digest.update(buffer, 0, read)
+            }
+        }
+        return digest.digest().joinToString(separator = "") { byte ->
+            "%02x".format(byte.toInt() and 0xff)
         }
     }
 
@@ -341,7 +462,10 @@ internal object DebugModelTestHarness {
         }
     }
 
-    private fun generateSyntheticScenes(directory: File): List<SyntheticScene> {
+    private fun generateSyntheticScenes(directory: File, scale: Int): List<SyntheticScene> {
+        require((scale == 2 || scale == 4) && TRUTH_SIZE % scale == 0) {
+            "synthetic reference size $TRUTH_SIZE must be divisible by supported model scale $scale"
+        }
         check(directory.mkdirs() || directory.isDirectory) { "could not create synthetic scene directory" }
         val sceneGenerators: List<Pair<String, () -> Bitmap>> = listOf(
             "siemens_star" to ::createSiemensStar,
@@ -356,14 +480,14 @@ internal object DebugModelTestHarness {
                 check(it.mkdirs() || it.isDirectory) { "could not create scene directory: $id" }
             }
             val truth = generator()
-            val truthFile = File(sceneDir, "truth_4x.png")
+            val truthFile = File(sceneDir, "truth_${scale}x.png")
             savePng(truth, truthFile)
 
-            val clean = downsampleArea4x(truth)
-            val cleanFile = File(sceneDir, "input_clean.png")
+            val clean = downsampleArea(truth, scale)
+            val cleanFile = File(sceneDir, "input_clean_x${scale}.png")
             savePng(clean, cleanFile)
 
-            val jpegFile = File(sceneDir, "input_jpeg_q80.jpg")
+            val jpegFile = File(sceneDir, "input_jpeg_q80_x${scale}.jpg")
             FileOutputStream(jpegFile).use { output ->
                 check(clean.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, output)) {
                     "could not encode q80 synthetic input: $id"
@@ -371,7 +495,7 @@ internal object DebugModelTestHarness {
             }
             val jpegDecoded = BitmapFactory.decodeFile(jpegFile.absolutePath)
                 ?: throw IllegalStateException("could not decode q80 synthetic input: $id")
-            val jpegPngFile = File(sceneDir, "input_jpeg_q80_decoded.png")
+            val jpegPngFile = File(sceneDir, "input_jpeg_q80_x${scale}_decoded.png")
             savePng(jpegDecoded, jpegPngFile)
 
             truth.recycle()
@@ -383,7 +507,8 @@ internal object DebugModelTestHarness {
 
     private fun buildBenchmarkInputs(
         scenes: List<SyntheticScene>,
-        outputRoot: File
+        outputRoot: File,
+        model: SuperResModelDescriptor
     ): List<BenchmarkInput> {
         check(outputRoot.mkdirs() || outputRoot.isDirectory) { "could not create benchmark output directory" }
         return scenes.flatMap { scene ->
@@ -400,8 +525,8 @@ internal object DebugModelTestHarness {
                     variant = variant,
                     input = input,
                     reference = scene.reference,
-                    modelOutput = File(outputDir, "sr_model_x4.png"),
-                    bicubicOutput = File(outputDir, "bicubic_x4.png")
+                    modelOutput = File(outputDir, "sr_${model.id}_x${model.scale}.png"),
+                    bicubicOutput = File(outputDir, "bicubic_x${model.scale}.png")
                 )
             }
         }
@@ -425,6 +550,7 @@ internal object DebugModelTestHarness {
     }
 
     private fun benchmarkRow(
+        model: SuperResModelDescriptor,
         sample: JSONObject,
         backendRequested: String,
         initialized: Boolean,
@@ -435,9 +561,10 @@ internal object DebugModelTestHarness {
         temperatureAfterC: Double?
     ): JSONObject {
         val row = JSONObject()
-            .put("modelId", currentModelId())
-            .put("architecture", "SRVGGNet compact")
-            .put("tileSize", SuperResModelSpec.TILE_SIZE)
+            .put("modelId", model.id)
+            .put("architecture", model.architecture)
+            .put("tileSize", model.tileSize)
+            .put("scale", model.scale)
             .put("backendRequested", backendRequested)
             .put("backendActual", sample.optString("backend", backendRequested))
             .put("scene", sample.optString("caseId", "unknown"))
@@ -465,6 +592,7 @@ internal object DebugModelTestHarness {
     }
 
     private fun failedRow(
+        model: SuperResModelDescriptor,
         backendRequested: String,
         error: String,
         initMs: Double,
@@ -473,9 +601,10 @@ internal object DebugModelTestHarness {
         temperatureBeforeC: Double?,
         temperatureAfterC: Double?
     ) = JSONObject()
-        .put("modelId", currentModelId())
-        .put("architecture", "SRVGGNet compact")
-        .put("tileSize", SuperResModelSpec.TILE_SIZE)
+        .put("modelId", model.id)
+        .put("architecture", model.architecture)
+        .put("tileSize", model.tileSize)
+        .put("scale", model.scale)
         .put("backendRequested", backendRequested)
         .put("backendActual", "unavailable")
         .put("scene", "*")
@@ -558,16 +687,17 @@ internal object DebugModelTestHarness {
         }
     }
 
-    private fun downsampleArea4x(source: Bitmap): Bitmap {
-        require(source.width == TRUTH_SIZE && source.height == TRUTH_SIZE)
+    private fun downsampleArea(source: Bitmap, factor: Int): Bitmap {
+        require(factor > 0 && source.width % factor == 0 && source.height % factor == 0)
         val sourcePixels = IntArray(source.width * source.height)
         source.getPixels(sourcePixels, 0, source.width, 0, 0, source.width, source.height)
-        val outputPixels = IntArray(INPUT_SIZE * INPUT_SIZE)
-        val factor = DOWNSAMPLE_FACTOR
+        val outputWidth = source.width / factor
+        val outputHeight = source.height / factor
+        val outputPixels = IntArray(outputWidth * outputHeight)
         val area = factor * factor
-        for (outY in 0 until INPUT_SIZE) {
+        for (outY in 0 until outputHeight) {
             val sourceY = outY * factor
-            for (outX in 0 until INPUT_SIZE) {
+            for (outX in 0 until outputWidth) {
                 val sourceX = outX * factor
                 var red = 0
                 var green = 0
@@ -581,14 +711,14 @@ internal object DebugModelTestHarness {
                         blue += Color.blue(pixel)
                     }
                 }
-                outputPixels[outY * INPUT_SIZE + outX] = Color.rgb(
+                outputPixels[outY * outputWidth + outX] = Color.rgb(
                     (red + area / 2) / area,
                     (green + area / 2) / area,
                     (blue + area / 2) / area
                 )
             }
         }
-        return Bitmap.createBitmap(outputPixels, INPUT_SIZE, INPUT_SIZE, Bitmap.Config.ARGB_8888)
+        return Bitmap.createBitmap(outputPixels, outputWidth, outputHeight, Bitmap.Config.ARGB_8888)
     }
 
     private fun createSiemensStar(): Bitmap = bitmapFromPixels { x, y ->
