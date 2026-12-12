@@ -16,13 +16,7 @@ internal object SuperResModelSpec {
     val BIN_FILE: String get() = defaultModel.binFile
     val INPUT_BLOB: String get() = defaultModel.inputBlob
     val OUTPUT_BLOB: String get() = defaultModel.outputBlob
-
     val PARAM_MAGIC: String get() = defaultModel.paramMagic
-    // Reference sizes and hashes are enforced before native load/self-test.
-    val PARAM_SIZE_HINT_BYTES: Long get() = defaultModel.paramSizeHintBytes
-    val BIN_SIZE_HINT_BYTES: Long get() = defaultModel.binSizeHintBytes
-    val PARAM_SHA256: String get() = defaultModel.paramSha256
-    val BIN_SHA256: String get() = defaultModel.binSha256
 
     val SCALE: Int get() = defaultModel.scale
     val TILE_SIZE: Int get() = defaultModel.tileSize
