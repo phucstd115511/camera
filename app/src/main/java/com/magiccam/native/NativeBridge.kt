@@ -175,7 +175,24 @@ object NativeBridge {
         val totalMs = (arr[2] as? Number)?.toDouble() ?: 0.0
         val error = arr[3] as? String
         if (fallback == 2) {
-            Log.e(SR_TAG, "align/merge failed job=$jobId: ${error ?: "no native detail"}")
+            val formatted = BurstCaptureConfig.formatNativeMergeError(error)
+            Log.e(SR_TAG, "align/merge failed job=$jobId: $formatted")
+            return AlignMergeResult(
+                framesUsed = framesUsed,
+                fallback = fallback,
+                totalMs = totalMs,
+                error = formatted
+            )
+        }
+        if (fallback == 1 && !error.isNullOrBlank()) {
+            val formatted = BurstCaptureConfig.formatNativeMergeError(error)
+            Log.w(SR_TAG, "align/merge single-frame fallback job=$jobId: $formatted")
+            return AlignMergeResult(
+                framesUsed = framesUsed,
+                fallback = fallback,
+                totalMs = totalMs,
+                error = formatted
+            )
         }
         return AlignMergeResult(
             framesUsed = framesUsed,

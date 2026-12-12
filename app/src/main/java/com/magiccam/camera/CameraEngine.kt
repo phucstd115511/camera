@@ -1982,7 +1982,7 @@ open class CameraEngine(appContext: Context?) {
         }
         if (jobId < 0) {
             return skipped(
-                "burst submission failed: ${NativeBridge.lastBurstSubmitError() ?: "native rejected frames"}"
+                "burst submission failed: ${BurstCaptureConfig.formatNativeMergeError(NativeBridge.lastBurstSubmitError())}"
             )
         }
 
@@ -1996,13 +1996,13 @@ open class CameraEngine(appContext: Context?) {
                     "alignAndMerge ${error.javaClass.simpleName}: ${error.message ?: "no detail"}"
                 )
             } ?: return skipped(
-                "alignAndMerge returned no result: ${NativeBridge.lastSuperResError() ?: "no detail"}"
+                "alignAndMerge returned no result: ${BurstCaptureConfig.formatNativeMergeError(NativeBridge.lastSuperResError())}"
             )
             if (merge.fallback == 2) {
                 return skipped(
-                    merge.error?.takeIf(String::isNotBlank)
-                        ?: NativeBridge.lastSuperResError()
-                        ?: "merge produced no image"
+                    BurstCaptureConfig.formatNativeMergeError(
+                        merge.error?.takeIf(String::isNotBlank) ?: NativeBridge.lastSuperResError()
+                    )
                 )
             }
 
@@ -2063,16 +2063,28 @@ open class CameraEngine(appContext: Context?) {
                 null
             }
             keepExport = true
-            Log.i(
-                SR_TAG,
-                "merge optional export completed job=$jobId framesUsed=${merge.framesUsed} " +
-                    "fallback=${merge.fallback} nativeMergeMs=${"%.3f".format(merge.totalMs)} " +
-                    "nativeExportMs=${"%.3f".format(exported.totalMs)} wallMs=$elapsedMs " +
-                    "dimensions=${exported.width}x${exported.height} bytes=${exported.bytes} " +
-                    "resultStored=true resultExported=true resultUsedForSR=false " +
-                    "rotation=${batch.rotationDegrees} mirrored=${batch.mirrorHorizontally} " +
-                    "path=${exportFile!!.absolutePath}"
-            )
+            if (merge.fallback == 0) {
+                Log.i(
+                    SR_TAG,
+                    "merge optional export completed job=$jobId framesUsed=${merge.framesUsed} " +
+                        "fallback=${merge.fallback} nativeMergeMs=${"%.3f".format(merge.totalMs)} " +
+                        "nativeExportMs=${"%.3f".format(exported.totalMs)} wallMs=$elapsedMs " +
+                        "dimensions=${exported.width}x${exported.height} bytes=${exported.bytes} " +
+                        "resultStored=true resultExported=true resultUsedForSR=false " +
+                        "rotation=${batch.rotationDegrees} mirrored=${batch.mirrorHorizontally} " +
+                        "path=${exportFile!!.absolutePath}"
+                )
+            } else {
+                Log.w(
+                    SR_TAG,
+                    "merge single-frame fallback exported job=$jobId framesUsed=${merge.framesUsed} " +
+                        "fallback=${merge.fallback} reason=$partialFallbackReason " +
+                        "nativeMergeMs=${"%.3f".format(merge.totalMs)} " +
+                        "nativeExportMs=${"%.3f".format(exported.totalMs)} wallMs=$elapsedMs " +
+                        "dimensions=${exported.width}x${exported.height} bytes=${exported.bytes} " +
+                        "path=${exportFile!!.absolutePath}"
+                )
+            }
             return MergeAttempt(
                 framesUsed = merge.framesUsed,
                 elapsedMs = elapsedMs,

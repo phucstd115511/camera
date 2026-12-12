@@ -28,4 +28,17 @@ object BurstCaptureConfig {
     const val MIN_SHARPNESS_RATIO = 0.60
     const val LOW_LIGHT_ISO = 800
     const val LOW_LIGHT_EXPOSURE_NS = 20_000_000L
+
+    fun formatNativeMergeError(rawError: String?): String {
+        val trimmed = rawError?.trim().orEmpty()
+        if (trimmed.isEmpty()) return "native merge failed without error detail"
+        return when {
+            trimmed.contains("FRAME_SIZE_MISMATCH") -> "frame size mismatch ($trimmed)"
+            trimmed.contains("ALIGN_INSUFFICIENT_FEATURES") ->
+                "align failed: insufficient features ($trimmed)"
+            trimmed.contains("ALIGN_TRANSLATION_TOO_LARGE") ->
+                "align failed: translation too large ($trimmed)"
+            else -> trimmed
+        }
+    }
 }
