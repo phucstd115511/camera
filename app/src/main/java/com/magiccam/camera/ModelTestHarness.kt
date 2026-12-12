@@ -770,7 +770,7 @@ internal object DebugModelTestHarness {
         canvas.drawText("White-on-black: 5x 10x", 72f, 770f, paint)
         paint.textSize = 22f
         canvas.drawText("Fine strokes | punctuation: . , : ; ! ? /", 72f, 850f, paint)
-        bitmap
+        return bitmap
     }
 
     private fun createGradient(): Bitmap = bitmapFromPixels { x, y ->
