@@ -858,6 +858,7 @@ open class CameraEngine(appContext: Context?) {
         _ui.update { it.copy(processingState = ProcessingState.CapturingBurst, lastError = null) }
 
         scope.launch(Dispatchers.IO) {
+            val captureTotalStartNs = System.nanoTime()
             var mediaUri: Uri? = null
             var callbackSent = false
             try {
@@ -933,6 +934,7 @@ open class CameraEngine(appContext: Context?) {
 
                 // The low-resolution Analysis stream is diagnostic/optional
                 // merge input only. It never becomes the SR input or fallback.
+                val mergeStageStartNs = System.nanoTime()
                 val rawBatch = try {
                     frameDeferred?.await()
                 } catch (error: CancellationException) {
@@ -945,9 +947,8 @@ open class CameraEngine(appContext: Context?) {
                 val selection = rawBatch?.let(::selectBurstFrames)
                 val batch = selection?.batch
                 val mergeAttempt = if (batch != null) {
-                    val mergeStartNs = System.nanoTime()
                     try {
-                        processOptionalBurstMerge(batch, captureDimensions)
+                        processOptionalBurstMerge(batch, captureDimensions, mergeStageStartNs)
                     } catch (error: CancellationException) {
                         throw error
                     } catch (error: Throwable) {
@@ -955,7 +956,7 @@ open class CameraEngine(appContext: Context?) {
                             (error.message ?: "no detail")
                         Log.e(SR_TAG, "merge failed; SR result is independent: $reason", error)
                         MergeAttempt(
-                            elapsedMs = elapsedDisplayMs(mergeStartNs),
+                            elapsedMs = elapsedDisplayMs(mergeStageStartNs),
                             error = reason
                         )
                     }
@@ -966,20 +967,30 @@ open class CameraEngine(appContext: Context?) {
                         frameCollector == null -> "burst skipped: no burst collector was available"
                         else -> "burst skipped: ImageAnalysis frames did not arrive before timeout"
                     }
+                    val mergeElapsedMs = if (mergeMode == MergeMode.OFF) {
+                        0L
+                    } else {
+                        elapsedDisplayMs(mergeStageStartNs)
+                    }
                     Log.w(
                         SR_TAG,
                         "merge skipped; SR on capture image source=ImageCapture " +
                             "dimensions=${captureDimensions?.first}x${captureDimensions?.second} reason=$reason"
                     )
-                    MergeAttempt(error = reason)
+                    MergeAttempt(elapsedMs = mergeElapsedMs, error = reason)
                 }
 
                 val fallbackReason = aiAttempt.fallbackReason.orEmpty()
+                val totalProcessingMs = BurstCaptureConfig.resolveTotalProcessingMs(
+                    captureStartNs = captureTotalStartNs,
+                    mergeMs = mergeAttempt.elapsedMs,
+                    srMs = aiAttempt.elapsedMs
+                )
                 val captureResult = CaptureResult(
                     sourcePath = sourcePath,
                     mergedPath = mergeAttempt.exportPath.orEmpty(),
                     enhancedPath = aiAttempt.path.orEmpty(),
-                    processingMs = mergeAttempt.elapsedMs + aiAttempt.elapsedMs,
+                    processingMs = totalProcessingMs,
                     mergeMs = mergeAttempt.elapsedMs,
                     mergeFallbackReason = mergeAttempt.error.orEmpty(),
                     srMs = aiAttempt.elapsedMs,
@@ -1914,24 +1925,21 @@ open class CameraEngine(appContext: Context?) {
         }
     }
 
-    private fun elapsedDisplayMs(startNs: Long): Long {
-        val elapsedNs = (System.nanoTime() - startNs).coerceAtLeast(0L)
-        if (elapsedNs == 0L) return 0L
-        return ((elapsedNs + 999_999L) / 1_000_000L).coerceAtLeast(1L)
-    }
+    private fun elapsedDisplayMs(startNs: Long): Long =
+        BurstCaptureConfig.elapsedDisplayMsFromNs(System.nanoTime() - startNs)
 
     /** Best-effort analysis merge/export; it never becomes the SR input. */
     private suspend fun processOptionalBurstMerge(
         batch: BurstBatch,
-        captureDimensions: Pair<Int, Int>?
+        captureDimensions: Pair<Int, Int>?,
+        stageStartNs: Long = System.nanoTime()
     ): MergeAttempt {
-        val startNs = System.nanoTime()
         val frameCount = batch.frames.size
         var exportFile: File? = null
         var keepExport = false
         fun skipped(
             reason: String,
-            elapsedMs: Long = elapsedDisplayMs(startNs)
+            elapsedMs: Long = BurstCaptureConfig.measureMergeAttemptMs(stageStartNs)
         ): MergeAttempt {
             exportFile?.let { runCatching { it.delete() } }
             Log.w(
@@ -2055,7 +2063,10 @@ open class CameraEngine(appContext: Context?) {
                 )
             }
 
-            val elapsedMs = elapsedDisplayMs(startNs)
+            val elapsedMs = BurstCaptureConfig.measureMergeAttemptMs(
+                startNs = stageStartNs,
+                nativeTotalMs = merge.totalMs
+            )
             val partialFallbackReason = if (merge.fallback == 1) {
                 merge.error?.takeIf(String::isNotBlank)
                     ?: "merge exported the single best ImageAnalysis frame"
@@ -2129,7 +2140,10 @@ open class CameraEngine(appContext: Context?) {
         var outputFile: File? = null
         fun failed(reason: String): CaptureImageEnhancement {
             outputFile?.let { runCatching { it.delete() } }
-            val elapsedMs = elapsedDisplayMs(startNs)
+            val elapsedMs = BurstCaptureConfig.measureMergeAttemptMs(
+                startNs = stageStartNs,
+                nativeTotalMs = merge.totalMs
+            )
             Log.e(
                 SR_TAG,
                 "capture-file SR fallback source=ImageCapture path=${File(sourcePath).name} " +

@@ -29,4 +29,29 @@ class BurstMergePolicyTest {
             BurstCaptureConfig.formatNativeMergeError("   ")
         )
     }
+
+    @Test
+    fun mergeAndTotalTimingsUseMeasuredNanoTimeNeverHardcodedZero() {
+        val mergeMs = BurstCaptureConfig.measureMergeAttemptMs(
+            startNs = 1_000_000L,
+            nowNs = 1_500_000L,
+            nativeTotalMs = 3.2
+        )
+        assertEquals(4L, mergeMs)
+
+        val wallOnlyMs = BurstCaptureConfig.measureMergeAttemptMs(
+            startNs = 10_000_000L,
+            nowNs = 22_000_000L,
+            nativeTotalMs = 0.0
+        )
+        assertEquals(12L, wallOnlyMs)
+
+        val totalMs = BurstCaptureConfig.resolveTotalProcessingMs(
+            captureStartNs = 1_000_000L,
+            nowNs = 45_000_000L,
+            mergeMs = 12L,
+            srMs = 15L
+        )
+        assertEquals(44L, totalMs)
+    }
 }

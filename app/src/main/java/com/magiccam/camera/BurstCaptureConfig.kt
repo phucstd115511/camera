@@ -1,5 +1,7 @@
 package com.magiccam.camera
 
+import kotlin.math.ceil
+
 /**
  * Selects the burst merge path without adding controls to the camera UI.
  * ROBUST is the requested default; CameraEngine logs when it must use the
@@ -40,5 +42,34 @@ object BurstCaptureConfig {
                 "align failed: translation too large ($trimmed)"
             else -> trimmed
         }
+    }
+
+    fun elapsedDisplayMsFromNs(elapsedNs: Long): Long {
+        if (elapsedNs <= 0L) return 0L
+        return ((elapsedNs + 999_999L) / 1_000_000L).coerceAtLeast(1L)
+    }
+
+    fun measureMergeAttemptMs(
+        startNs: Long,
+        nowNs: Long = System.nanoTime(),
+        nativeTotalMs: Double = 0.0
+    ): Long {
+        val wallMs = elapsedDisplayMsFromNs((nowNs - startNs).coerceAtLeast(0L))
+        val nativeCeilMs = if (nativeTotalMs.isFinite() && nativeTotalMs > 0.0) {
+            ceil(nativeTotalMs).toLong().coerceAtLeast(1L)
+        } else {
+            0L
+        }
+        return maxOf(wallMs, nativeCeilMs)
+    }
+
+    fun resolveTotalProcessingMs(
+        captureStartNs: Long,
+        nowNs: Long = System.nanoTime(),
+        mergeMs: Long,
+        srMs: Long
+    ): Long {
+        val wallTotalMs = elapsedDisplayMsFromNs((nowNs - captureStartNs).coerceAtLeast(0L))
+        return maxOf(wallTotalMs, mergeMs + srMs)
     }
 }
