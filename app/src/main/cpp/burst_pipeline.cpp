@@ -1113,8 +1113,11 @@ public:
                 size_t yRequired = 0;
                 size_t uRequired = 0;
                 size_t vRequired = 0;
+                if (frame.width != width || frame.height != height) {
+                    setError("FRAME_SIZE_MISMATCH: frame dimensions do not match burst dimensions");
+                    return -1;
+                }
                 if (!frame.yPlane || !frame.uPlane || !frame.vPlane ||
-                    frame.width != width || frame.height != height ||
                     !requiredPlaneBytes(height, width, frame.yStride,
                                         frame.yPixelStride, yRequired) ||
                     !requiredPlaneBytes(chromaHeight, chromaWidth, frame.uStride,
@@ -1387,6 +1390,8 @@ public:
                    jobId, outResult.error.c_str());
             return -1;
         }
+        SR_LOGI("merged bitmap ready job=%d %dx%d",
+                jobId, merge.merged.cols, merge.merged.rows);
         ZF_LOG("alignAndMerge: jobId=%d stored merged=%dx%d framesAligned=%d "
                "releasedFrames=%zu mergeMs=%.3f",
                jobId, merge.merged.cols, merge.merged.rows,
