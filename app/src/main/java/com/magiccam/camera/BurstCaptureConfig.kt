@@ -21,6 +21,9 @@ enum class MergeMode {
  */
 object BurstCaptureConfig {
     @Volatile
+    var burstMergeEnabled: Boolean = true
+
+    @Volatile
     var mergeMode: MergeMode = MergeMode.ROBUST
 
     const val MAX_FRAMES = 12
@@ -71,6 +74,14 @@ object BurstCaptureConfig {
     ): Long {
         val wallTotalMs = elapsedDisplayMsFromNs((nowNs - captureStartNs).coerceAtLeast(0L))
         return maxOf(wallTotalMs, mergeMs + srMs)
+    }
+
+    fun isBurstMergeActive(): Boolean = burstMergeEnabled && mergeMode != MergeMode.OFF
+
+    fun burstDisabledReason(): String = when {
+        !burstMergeEnabled -> "burst skipped: burstMergeEnabled=false"
+        mergeMode == MergeMode.OFF -> "burst skipped: MergeMode.OFF"
+        else -> ""
     }
 
     fun formatMergeSkippedSrMessage(

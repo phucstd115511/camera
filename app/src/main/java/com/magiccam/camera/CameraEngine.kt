@@ -846,13 +846,16 @@ open class CameraEngine(appContext: Context?) {
         val aiEnhancementRequested = _ui.value.aiEnhanceEnabled
         val zoomRatioAtShutter = _ui.value.zoomRatio
         val mergeMode = BurstCaptureConfig.mergeMode
-        val frameCollector = if (imageAnalysis != null && mergeMode != MergeMode.OFF) {
+        val burstMergeActive = BurstCaptureConfig.isBurstMergeActive()
+        val frameCollector = if (imageAnalysis != null && burstMergeActive) {
             createBurstCollector(
                 mergeMode = mergeMode,
                 mirrorHorizontally = selectedLensFacing == CameraSelector.LENS_FACING_FRONT
             )
         } else {
-            if (mergeMode == MergeMode.OFF) Log.i(SR_TAG, "burst skipped: MergeMode.OFF")
+            if (!burstMergeActive) {
+                Log.i(SR_TAG, "${BurstCaptureConfig.burstDisabledReason()}; capture + SR only")
+            }
             null
         }
         _ui.update { it.copy(processingState = ProcessingState.CapturingBurst, lastError = null) }
@@ -934,59 +937,65 @@ open class CameraEngine(appContext: Context?) {
 
                 // The low-resolution Analysis stream is diagnostic/optional
                 // merge input only. It never becomes the SR input or fallback.
-                val mergeStageStartNs = System.nanoTime()
-                val rawBatch = try {
-                    frameDeferred?.await()
-                } catch (error: CancellationException) {
-                    throw error
-                } catch (error: Throwable) {
-                    Log.e(SR_TAG, "ImageAnalysis batch unavailable; retaining ImageCapture result", error)
-                    null
-                }
-                if (rawBatch == null) frameCollector?.let(::releaseBurstCollector)
-                val selection = rawBatch?.let(::selectBurstFrames)
-                val batch = selection?.batch
-                val mergeAttempt = if (batch != null) {
-                    try {
-                        processOptionalBurstMerge(batch, captureDimensions, mergeStageStartNs)
-                    } catch (error: CancellationException) {
-                        throw error
-                    } catch (error: Throwable) {
-                        val reason = "optional merge/export ${error.javaClass.simpleName}: " +
-                            (error.message ?: "no detail")
-                        Log.e(
-                            SR_TAG,
-                            BurstCaptureConfig.formatMergeSkippedSrMessage(
-                                captureDimensions = captureDimensions,
-                                reason = reason
-                            ),
-                            error
-                        )
-                        MergeAttempt(
-                            elapsedMs = elapsedDisplayMs(mergeStageStartNs),
-                            error = reason
-                        )
-                    }
-                } else {
-                    val reason = selection?.skippedReason ?: when {
-                        mergeMode == MergeMode.OFF -> "burst skipped: MergeMode.OFF"
-                        imageAnalysis == null -> "burst skipped: ImageAnalysis stream could not be bound"
-                        frameCollector == null -> "burst skipped: no burst collector was available"
-                        else -> "burst skipped: ImageAnalysis frames did not arrive before timeout"
-                    }
-                    val mergeElapsedMs = if (mergeMode == MergeMode.OFF) {
-                        0L
-                    } else {
-                        elapsedDisplayMs(mergeStageStartNs)
-                    }
-                    Log.w(
+                val mergeAttempt = if (!burstMergeActive) {
+                    val reason = BurstCaptureConfig.burstDisabledReason()
+                    Log.i(
                         SR_TAG,
                         BurstCaptureConfig.formatMergeSkippedSrMessage(
                             captureDimensions = captureDimensions,
                             reason = reason
                         )
                     )
-                    MergeAttempt(elapsedMs = mergeElapsedMs, error = reason)
+                    MergeAttempt(elapsedMs = 0L, error = reason)
+                } else {
+                    val mergeStageStartNs = System.nanoTime()
+                    val rawBatch = try {
+                        frameDeferred?.await()
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (error: Throwable) {
+                        Log.e(SR_TAG, "ImageAnalysis batch unavailable; retaining ImageCapture result", error)
+                        null
+                    }
+                    if (rawBatch == null) frameCollector?.let(::releaseBurstCollector)
+                    val selection = rawBatch?.let(::selectBurstFrames)
+                    val batch = selection?.batch
+                    if (batch != null) {
+                        try {
+                            processOptionalBurstMerge(batch, captureDimensions, mergeStageStartNs)
+                        } catch (error: CancellationException) {
+                            throw error
+                        } catch (error: Throwable) {
+                            val reason = "optional merge/export ${error.javaClass.simpleName}: " +
+                                (error.message ?: "no detail")
+                            Log.e(
+                                SR_TAG,
+                                BurstCaptureConfig.formatMergeSkippedSrMessage(
+                                    captureDimensions = captureDimensions,
+                                    reason = reason
+                                ),
+                                error
+                            )
+                            MergeAttempt(
+                                elapsedMs = elapsedDisplayMs(mergeStageStartNs),
+                                error = reason
+                            )
+                        }
+                    } else {
+                        val reason = selection?.skippedReason ?: when {
+                            imageAnalysis == null -> "burst skipped: ImageAnalysis stream could not be bound"
+                            frameCollector == null -> "burst skipped: no burst collector was available"
+                            else -> "burst skipped: ImageAnalysis frames did not arrive before timeout"
+                        }
+                        Log.w(
+                            SR_TAG,
+                            BurstCaptureConfig.formatMergeSkippedSrMessage(
+                                captureDimensions = captureDimensions,
+                                reason = reason
+                            )
+                        )
+                        MergeAttempt(elapsedMs = elapsedDisplayMs(mergeStageStartNs), error = reason)
+                    }
                 }
 
                 val fallbackReason = aiAttempt.fallbackReason.orEmpty()
@@ -1444,7 +1453,7 @@ open class CameraEngine(appContext: Context?) {
         mergeMode: MergeMode,
         mirrorHorizontally: Boolean
     ): BurstCollector? = synchronized(burstRingLock) {
-        if (mergeMode == MergeMode.OFF) return@synchronized null
+        if (!BurstCaptureConfig.burstMergeEnabled || mergeMode == MergeMode.OFF) return@synchronized null
         if (activeBurst != null) {
             Log.w(SR_TAG, "burst skipped: another ImageAnalysis capture is still active")
             return@synchronized null
@@ -1564,7 +1573,7 @@ open class CameraEngine(appContext: Context?) {
 
     private fun onImageProxy(proxy: ImageProxy) {
         try {
-            if (BurstCaptureConfig.mergeMode == MergeMode.OFF) return
+            if (!BurstCaptureConfig.isBurstMergeActive()) return
             val nowNs = System.nanoTime()
             val planes = proxy.planes
             if (proxy.format != ImageFormat.YUV_420_888 || planes.size != 3 ||
@@ -1963,6 +1972,7 @@ open class CameraEngine(appContext: Context?) {
             return MergeAttempt(elapsedMs = elapsedMs, error = reason)
         }
 
+        if (!BurstCaptureConfig.burstMergeEnabled) return skipped("burst skipped: burstMergeEnabled=false", elapsedMs = 0L)
         if (frameCount < 2) return skipped("burst skipped: native merge requires at least two selected frames")
         if (batch.requestedMode == MergeMode.OFF) return skipped("burst skipped: MergeMode.OFF")
         if (!NativeBridge.isLoaded()) {

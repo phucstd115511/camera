@@ -1,6 +1,7 @@
 package com.magiccam.camera
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -68,5 +69,29 @@ class BurstMergePolicyTest {
         assertTrue(msg.contains("analysis=640x480"))
         assertTrue(msg.contains("frames=3"))
         assertTrue(msg.contains("reason=align failed: insufficient features"))
+    }
+
+    @Test
+    fun burstMergeEnabledFalseRoutesToCapturePlusSrOnly() {
+        val prevEnabled = BurstCaptureConfig.burstMergeEnabled
+        val prevMode = BurstCaptureConfig.mergeMode
+        try {
+            BurstCaptureConfig.burstMergeEnabled = true
+            BurstCaptureConfig.mergeMode = MergeMode.ROBUST
+            assertTrue(BurstCaptureConfig.isBurstMergeActive())
+            assertEquals("", BurstCaptureConfig.burstDisabledReason())
+
+            BurstCaptureConfig.burstMergeEnabled = false
+            assertFalse(BurstCaptureConfig.isBurstMergeActive())
+            assertEquals("burst skipped: burstMergeEnabled=false", BurstCaptureConfig.burstDisabledReason())
+
+            BurstCaptureConfig.burstMergeEnabled = true
+            BurstCaptureConfig.mergeMode = MergeMode.OFF
+            assertFalse(BurstCaptureConfig.isBurstMergeActive())
+            assertEquals("burst skipped: MergeMode.OFF", BurstCaptureConfig.burstDisabledReason())
+        } finally {
+            BurstCaptureConfig.burstMergeEnabled = prevEnabled
+            BurstCaptureConfig.mergeMode = prevMode
+        }
     }
 }
