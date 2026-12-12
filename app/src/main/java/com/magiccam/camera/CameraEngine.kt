@@ -954,7 +954,14 @@ open class CameraEngine(appContext: Context?) {
                     } catch (error: Throwable) {
                         val reason = "optional merge/export ${error.javaClass.simpleName}: " +
                             (error.message ?: "no detail")
-                        Log.e(SR_TAG, "merge failed; SR result is independent: $reason", error)
+                        Log.e(
+                            SR_TAG,
+                            BurstCaptureConfig.formatMergeSkippedSrMessage(
+                                captureDimensions = captureDimensions,
+                                reason = reason
+                            ),
+                            error
+                        )
                         MergeAttempt(
                             elapsedMs = elapsedDisplayMs(mergeStageStartNs),
                             error = reason
@@ -974,8 +981,10 @@ open class CameraEngine(appContext: Context?) {
                     }
                     Log.w(
                         SR_TAG,
-                        "merge skipped; SR on capture image source=ImageCapture " +
-                            "dimensions=${captureDimensions?.first}x${captureDimensions?.second} reason=$reason"
+                        BurstCaptureConfig.formatMergeSkippedSrMessage(
+                            captureDimensions = captureDimensions,
+                            reason = reason
+                        )
                     )
                     MergeAttempt(elapsedMs = mergeElapsedMs, error = reason)
                 }
@@ -1944,9 +1953,12 @@ open class CameraEngine(appContext: Context?) {
             exportFile?.let { runCatching { it.delete() } }
             Log.w(
                 SR_TAG,
-                "merge skipped, SR on capture image source=ImageCapture " +
-                    "dimensions=${captureDimensions?.first}x${captureDimensions?.second} " +
-                    "analysis=${batch.width}x${batch.height} frames=$frameCount reason=$reason"
+                BurstCaptureConfig.formatMergeSkippedSrMessage(
+                    captureDimensions = captureDimensions,
+                    analysisDimensions = batch.width to batch.height,
+                    frames = frameCount,
+                    reason = reason
+                )
             )
             return MergeAttempt(elapsedMs = elapsedMs, error = reason)
         }

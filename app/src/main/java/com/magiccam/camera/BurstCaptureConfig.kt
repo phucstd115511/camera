@@ -72,4 +72,21 @@ object BurstCaptureConfig {
         val wallTotalMs = elapsedDisplayMsFromNs((nowNs - captureStartNs).coerceAtLeast(0L))
         return maxOf(wallTotalMs, mergeMs + srMs)
     }
+
+    fun formatMergeSkippedSrMessage(
+        captureDimensions: Pair<Int, Int>?,
+        analysisDimensions: Pair<Int, Int>? = null,
+        frames: Int? = null,
+        reason: String
+    ): String = buildString {
+        append("merge skipped, SR on capture image source=ImageCapture ")
+        append("dimensions=${captureDimensions?.first}x${captureDimensions?.second} ")
+        if (analysisDimensions != null) {
+            append("analysis=${analysisDimensions.first}x${analysisDimensions.second} ")
+        }
+        if (frames != null) {
+            append("frames=$frames ")
+        }
+        append("reason=$reason")
+    }
 }

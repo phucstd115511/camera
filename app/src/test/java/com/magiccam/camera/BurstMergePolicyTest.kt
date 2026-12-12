@@ -54,4 +54,19 @@ class BurstMergePolicyTest {
         )
         assertEquals(44L, totalMs)
     }
+
+    @Test
+    fun mergeSkipLogUsesExactMagiccamSrFallbackPhrase() {
+        val msg = BurstCaptureConfig.formatMergeSkippedSrMessage(
+            captureDimensions = 3072 to 4096,
+            analysisDimensions = 640 to 480,
+            frames = 3,
+            reason = "align failed: insufficient features"
+        )
+        assertTrue(msg.startsWith("merge skipped, SR on capture image "))
+        assertTrue(msg.contains("dimensions=3072x4096"))
+        assertTrue(msg.contains("analysis=640x480"))
+        assertTrue(msg.contains("frames=3"))
+        assertTrue(msg.contains("reason=align failed: insufficient features"))
+    }
 }
