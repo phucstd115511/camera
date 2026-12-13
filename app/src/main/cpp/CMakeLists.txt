@@ -141,10 +141,6 @@ else()
     )
     add_test(NAME super_res_model_contract_test COMMAND super_res_model_contract_test)
 
-    # burst_pipeline_test hardcodes /tmp/phase2_host_test for its log/export
-    # paths (it freopens stderr there), so make sure the directory exists
-    # before ctest runs it.
-    file(MAKE_DIRECTORY "/tmp/phase2_host_test")
     add_executable(burst_pipeline_test
         burst_pipeline_test.cpp
         burst_pipeline.cpp
@@ -166,5 +162,5 @@ else()
         opencv_photo
         opencv_video
     )
-    add_test(NAME burst_pipeline_test COMMAND burst_pipeline_test)
+    add_test(NAME burst_pipeline_test COMMAND burst_pipeline_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
 endif()

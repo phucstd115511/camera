@@ -72,8 +72,12 @@ static zoomforge::BurstFrameRef makeTexturedYuvFrame(std::vector<uint8_t>& y,
     return ref;
 }
 
-int main() {
-    const std::string logFile = "/tmp/phase2_host_test/burst_pipeline_stderr.log";
+int main(int argc, char** argv) {
+    const char* envDir = std::getenv("BURST_TEST_OUT_DIR");
+    const std::string outDir = (argc > 1 && argv[1] && argv[1][0] != '\0')
+        ? std::string(argv[1])
+        : (envDir && envDir[0] != '\0' ? std::string(envDir) : std::string("."));
+    const std::string logFile = outDir + "/burst_pipeline_stderr.log";
     std::FILE* redirected = std::freopen(logFile.c_str(), "w", stderr);
     if (!redirected) return 2;
 
