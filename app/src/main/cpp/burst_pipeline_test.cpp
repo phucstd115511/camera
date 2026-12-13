@@ -115,7 +115,7 @@ int main(int argc, char** argv) {
           "copyMergedBitmapRgba succeeds for jobId");
 
     zoomforge::MergedImageFileResult exportRes;
-    const std::string outPath = "/tmp/phase2_host_test/b2_export.ppm";
+    const std::string outPath = outDir + "/b2_export.ppm";
     std::remove(outPath.c_str());
     CHECK(pipeline->exportMergedImageFile(jobId, outPath, 92, 0, false, exportRes) == 0,
           "exportMergedImageFile succeeds for jobId");
