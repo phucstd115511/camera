@@ -211,9 +211,10 @@ public:
         opt.use_fp16_arithmetic = true;
         opt.use_fp16_storage = true;
         opt.use_packing_layout = true;
-        opt.use_spirv_compile = true;
-        opt.linux_multithread = true;
-        net_.set_option(opt);
+        // NCNN 2026xxxx removed Option::use_spirv_compile/linux_multithread
+        // and Net::set_option(); the option is now a public Net member that
+        // must be assigned before loading the model.
+        net_.opt = opt;
 
         // NCNN expects the model directory plus param/bin filenames. The
         // Kotlin camera engine copies the bundled assets into app cache and
@@ -246,6 +247,19 @@ public:
                     paramPath.c_str(), loadParamResult);
             error_ = "NCNN load_param failed: path=" + paramPath +
                      " result=" + std::to_string(loadParamResult);
+            return -1;
+        }
+        std::ifstream binFile(binPath, std::ios::binary | std::ios::ate);
+        if (!binFile.is_open()) {
+            error_ = "could not open NCNN bin file: " + binPath;
+            SR_LOGE("%s", error_.c_str());
+            return -1;
+        }
+        const std::streamoff binSize = binFile.tellg();
+        binFile.close();
+        if (binSize <= 0) {
+            error_ = "empty NCNN bin file: " + binPath;
+            SR_LOGE("%s", error_.c_str());
             return -1;
         }
         const int loadModelResult = net_.load_model(binPath.c_str());
@@ -612,6 +626,17 @@ private:
     //     we let ncnn do the conversion instead of indexing by hand.
     //   * from_pixels() emits 0..255 floats; super-resolution models almost
     //     always want 0..1, hence the scale below.
+    // ncnn::Mat has no operator*= in this NCNN version; scale element-wise.
+    static void scaleInPlace(ncnn::Mat& mat, float scale) {
+        const int count = mat.w * mat.h;
+        for (int q = 0; q < mat.c; ++q) {
+            float* p = mat.channel(q);
+            for (int i = 0; i < count; ++i) {
+                p[i] *= scale;
+            }
+        }
+    }
+
     cv::Mat runTile(const cv::Mat& tileIn, bool logTensorContract = false) {
         const int w = tileIn.cols;
         const int h = tileIn.rows;
@@ -644,7 +669,7 @@ private:
             error_ = "NCNN input tensor must be planar RGB with shape WxHx3";
             return cv::Mat();
         }
-        in *= 1.0f / 255.0f;  // normalise from [0, 255] to [0, 1]
+        scaleInPlace(in, 1.0f / 255.0f);  // normalise from [0, 255] to [0, 1]
         if (logTensorContract) {
             double inputSum = 0.0;
             float inputMinimum = std::numeric_limits<float>::infinity();
@@ -726,7 +751,7 @@ private:
         // The bundled Real-ESRGAN graph usually emits normalized [0,1]
         // floats; keep support for models producing direct [0,255] pixels.
         const bool scaleUnitOutputToByte = peak <= 2.0f;
-        if (scaleUnitOutputToByte) out *= 255.0f;
+        if (scaleUnitOutputToByte) scaleInPlace(out, 255.0f);
         std::uint64_t clampedBelowByte = 0;
         std::uint64_t clampedAboveByte = 0;
         for (int q = 0; q < out.c; ++q) {

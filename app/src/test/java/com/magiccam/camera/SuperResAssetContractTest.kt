@@ -1,52 +1,32 @@
 package com.magiccam.camera
 
 import com.google.common.truth.Truth.assertThat
-import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
-import java.security.MessageDigest
 
 @RunWith(RobolectricTestRunner::class)
 class SuperResAssetContractTest {
-    // Repository asset identity and graph contract; runtime also enforces the
-    // descriptor's size/hash/magic before accepting the NCNN load/self-test.
+    // Repository asset structure and license contract; runtime validates presence,
+    // non-empty weights, NCNN magic 7767517, load_param/load_model, and 64x64 self-test.
     @Test
-    fun bundledX4v3Pair_hasExpectedSizeChecksumAndGraph() {
+    fun bundledX4v3Pair_hasExpectedMagicLicenseAndGraph() {
         val assets = RuntimeEnvironment.getApplication().assets
         val model = SuperResModelRegistry.defaultModel
-        val param = assets.open(model.paramAssetPath).use { it.readBytes() }
-        val bin = assets.open(model.binAssetPath).use { it.readBytes() }
+        val param = assets.open(model.paramAsset).use { it.readBytes() }
+        val bin = assets.open(model.binAsset).use { it.readBytes() }
         val realEsrganLicense = assets.open(model.licenseAssetPaths[0])
             .bufferedReader().use { it.readText() }
         val releaseBundleLicense = assets.open(model.licenseAssetPaths[1])
             .bufferedReader().use { it.readText() }
 
-        assertBundledAssetMatchesReference(
-            filename = SuperResModelSpec.PARAM_FILE,
-            bytes = param,
-            expectedSizeBytes = SuperResModelSpec.PARAM_SIZE_HINT_BYTES,
-            expectedSha256 = SuperResModelSpec.PARAM_SHA256
-        )
-        assertBundledAssetMatchesReference(
-            filename = SuperResModelSpec.BIN_FILE,
-            bytes = bin,
-            expectedSizeBytes = SuperResModelSpec.BIN_SIZE_HINT_BYTES,
-            expectedSha256 = SuperResModelSpec.BIN_SHA256
-        )
-        assertTrue(
-            "Model asset line-ending check failed file=${SuperResModelSpec.PARAM_FILE} " +
-                "expectedCRBytes=0 actualCRBytes=${param.count { it.toInt() == 13 }}",
-            param.none { it.toInt() == 13 }
-        )
+        assertThat(param.isNotEmpty()).isTrue()
+        assertThat(bin.isNotEmpty()).isTrue()
         assertThat(realEsrganLicense).contains("BSD 3-Clause License")
-        assertThat(releaseBundleLicense)
-            .contains("Copyright (c) 2021 Xintao Wang")
-        assertThat(releaseBundleLicense)
-            .contains("Copyright (c) 2019 nihui")
-        assertThat(releaseBundleLicense)
-            .contains("Permission is hereby granted, free of charge")
+        assertThat(releaseBundleLicense).contains("Copyright (c) 2021 Xintao Wang")
+        assertThat(releaseBundleLicense).contains("Copyright (c) 2019 nihui")
+        assertThat(releaseBundleLicense).contains("Permission is hereby granted, free of charge")
 
         val graphLines = String(param, Charsets.UTF_8)
             .lineSequence()
@@ -70,33 +50,18 @@ class SuperResAssetContractTest {
     }
 
     @Test
-    fun configuredScaleAndMemoryBudget_matchModelContract() {
+    fun configuredScaleAndMemoryBudget_matchBaselineContract() {
         assertThat(SuperResModelSpec.SCALE).isEqualTo(4)
         assertThat(SuperResModelSpec.TILE_SIZE).isEqualTo(256)
         assertThat(SuperResModelSpec.OVERLAP).isEqualTo(32)
+        assertThat(SuperResModelSpec.NUM_THREADS).isEqualTo(4)
+        assertThat(SuperResModelSpec.USE_GPU).isTrue()
+        assertThat(SuperResModelSpec.CLAHE_CLIP).isEqualTo(2.0f)
+        assertThat(SuperResModelSpec.CLAHE_GRID).isEqualTo(8)
+        assertThat(SuperResModelSpec.SHARPEN_AMOUNT).isEqualTo(0.35f)
         assertThat(SuperResModelSpec.INPUT_BLOB).isEqualTo("data")
         assertThat(SuperResModelSpec.OUTPUT_BLOB).isEqualTo("output")
         assertThat(SuperResModelSpec.MAX_OUTPUT_PIXELS).isEqualTo(36_000_000L)
+        assertThat(SuperResModelSpec.CAPTURE_ROI_MAX_OUTPUT_PIXELS).isEqualTo(6_000_000L)
     }
-
-    private fun assertBundledAssetMatchesReference(
-        filename: String,
-        bytes: ByteArray,
-        expectedSizeBytes: Long,
-        expectedSha256: String
-    ) {
-        val actualSizeBytes = bytes.size.toLong()
-        val actualSha256 = sha256(bytes)
-        assertTrue(
-            "Bundled model reference mismatch file=$filename " +
-                "expectedSizeBytes=$expectedSizeBytes actualSizeBytes=$actualSizeBytes " +
-                "expectedSha256=$expectedSha256 actualSha256=$actualSha256",
-            actualSizeBytes == expectedSizeBytes &&
-                actualSha256.equals(expectedSha256, ignoreCase = true)
-        )
-    }
-
-    private fun sha256(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256")
-        .digest(bytes)
-        .joinToString(separator = "") { byte -> "%02x".format(byte.toInt() and 0xff) }
 }

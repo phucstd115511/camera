@@ -88,7 +88,17 @@ if(ANDROID)
 
     if(_ncnn_root AND EXISTS "${_ncnn_header}" AND _ncnn_package_configs)
         find_package(ncnn REQUIRED NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
+        # The NCNN package exports <ABI>/include/ncnn as its include dir and
+        # -fno-exceptions as an interface option. Our sources include
+        # <ncnn/...> and use try/catch (OpenCV pipelines), so point the
+        # include at the parent dir and drop -fno-exceptions propagation.
+        set_target_properties(ncnn PROPERTIES
+            INTERFACE_INCLUDE_DIRECTORIES "${_ncnn_abi_dir}/include"
+            INTERFACE_COMPILE_OPTIONS "-fno-rtti")
         target_link_libraries(zoomforge_native ncnn)
+        # Bundled glslang objects reference std::__ndk1::__hash_memory, which
+        # NDK r27 libc++ no longer provides. Supply a local definition.
+        target_sources(zoomforge_native PRIVATE hash_memory_shim.cpp)
         if(DEFINED NCNN_VERSION AND NOT "${NCNN_VERSION}" STREQUAL "")
             set(_ncnn_version "${NCNN_VERSION}")
         elseif(DEFINED ncnn_VERSION AND NOT "${ncnn_VERSION}" STREQUAL "")
@@ -130,4 +140,27 @@ else()
         ${CMAKE_CURRENT_SOURCE_DIR}
     )
     add_test(NAME super_res_model_contract_test COMMAND super_res_model_contract_test)
+
+    add_executable(burst_pipeline_test
+        burst_pipeline_test.cpp
+        burst_pipeline.cpp
+        align_merge.cpp
+        ai_super_res.cpp
+    )
+    target_include_directories(
+        burst_pipeline_test PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${OpenCV_INCLUDE_DIRS}
+    )
+    # Link only the modules the host test actually uses. ${OpenCV_LIBS} also
+    # pulls viz/videoio/hdf/imgcodecs, whose optional deps (VTK, HDF5,
+    # libjxl, OpenEXR) are exactly what the test's imwrite stub avoids;
+    # linking them would break the host build on machines without them.
+    target_link_libraries(burst_pipeline_test
+        opencv_core
+        opencv_imgproc
+        opencv_photo
+        opencv_video
+    )
+    add_test(NAME burst_pipeline_test COMMAND burst_pipeline_test WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
 endif()
