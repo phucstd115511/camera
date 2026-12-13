@@ -240,7 +240,8 @@ internal data class SuperResLoadResult(
     val model: SuperResModelDescriptor,
     val modelDir: File? = null,
     val backend: String? = null,
-    val errorReason: String? = null
+    val errorReason: String? = null,
+    val runtimeReady: Boolean = false
 )
 
 /**
@@ -392,7 +393,8 @@ internal object SuperResModelLoader {
                 ok = true,
                 model = model,
                 modelDir = File(cacheRoot, model.id),
-                backend = "already-initialized"
+                backend = "already-initialized",
+                runtimeReady = true
             )
         }
 
@@ -414,13 +416,19 @@ internal object SuperResModelLoader {
             )
             val (primaryOk, primaryDetail) = initNative(model, modelDir, model.useGpu)
             if (primaryOk) {
-                val backend = if (model.useGpu) "vulkan-requested" else "cpu"
+                val backend = if (model.useGpu) "vulkan" else "cpu"
                 logSink.info(
                     SuperResModelRegistry.SR_LOG_TAG,
-                    "model verified id=${model.id} status=${model.status.name} " +
-                        "backend=$backend selfTest=64x64->${64 * model.scale}x${64 * model.scale} passed"
+                    "runtime ready id=${model.id} backend=$backend " +
+                        "selfTest=64x64->${64 * model.scale}x${64 * model.scale} passed"
                 )
-                SuperResLoadResult(ok = true, model = model, modelDir = modelDir, backend = backend)
+                SuperResLoadResult(
+                    ok = true,
+                    model = model,
+                    modelDir = modelDir,
+                    backend = backend,
+                    runtimeReady = true
+                )
             } else {
                 val primaryFailure = primaryDetail?.takeIf { it.isNotBlank() }
                     ?: "${if (model.useGpu) "Vulkan" else "CPU"}-requested NCNN initialization failed without details"
@@ -433,10 +441,16 @@ internal object SuperResModelLoader {
                     if (cpuOk) {
                         logSink.warn(
                             SuperResModelRegistry.SR_LOG_TAG,
-                            "model verified id=${model.id} status=${model.status.name} " +
-                                "backend=cpu fallbackFrom=vulkan selfTest=64x64->${64 * model.scale}x${64 * model.scale} passed"
+                            "runtime ready id=${model.id} backend=cpu fallbackFrom=vulkan " +
+                                "selfTest=64x64->${64 * model.scale}x${64 * model.scale} passed"
                         )
-                        return SuperResLoadResult(ok = true, model = model, modelDir = modelDir, backend = "cpu")
+                        return SuperResLoadResult(
+                            ok = true,
+                            model = model,
+                            modelDir = modelDir,
+                            backend = "cpu",
+                            runtimeReady = true
+                        )
                     }
                     val cpuFailure = cpuDetail?.takeIf { it.isNotBlank() }
                         ?: "CPU NCNN initialization failed without details"
