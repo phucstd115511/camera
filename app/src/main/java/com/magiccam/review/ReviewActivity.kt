@@ -68,8 +68,8 @@ import kotlinx.coroutines.withContext
  * Review screen: draggable Before/After divider (merged vs. AI-enhanced),
  * pinch-to-zoom for pixel peeping, per-stage timings, real Share/Save.
  *
- * Bitmaps are decoded from disk with power-of-two downsampling and recycled
- * when the screen leaves. Temp capture files are deleted on destroy; a saved
+ * Bitmaps are decoded from disk with power-of-two downsampling and reclaimed by
+ * GC once Compose finishes drawing. Temp capture files are deleted on destroy; a saved
  * copy lives on in MediaStore.
  */
 class ReviewActivity : ComponentActivity() {
@@ -402,12 +402,12 @@ private fun ReviewContent(
         result.sourcePath
     }
 
-    DisposableEffect(beforeBitmap, afterBitmap) {
-        onDispose {
-            if (beforeBitmap !== afterBitmap) beforeBitmap?.recycle()
-            afterBitmap?.recycle()
-        }
-    }
+    // Do not call Bitmap.recycle() manually on bitmaps handed to Compose Image:
+    // changing keys (e.g., when afterBitmap finishes decoding while beforeBitmap
+    // is still rendered) or closing ReviewActivity while RenderThread draws the
+    // previous frame would recycle a bitmap still referenced by Canvas/DisplayList.
+    val shownImage = remember(shown) { shown?.asImageBitmap() }
+    val beforeImage = remember(beforeBitmap) { beforeBitmap?.asImageBitmap() }
 
     Box(
         Modifier
@@ -415,7 +415,7 @@ private fun ReviewContent(
             .background(MaterialTheme.colorScheme.background)
             .clipToBounds()
     ) {
-        if (shown == null) {
+        if (shownImage == null) {
             Text(
                 stringResource(R.string.review_no_result),
                 Modifier.align(Alignment.Center),
@@ -441,12 +441,12 @@ private fun ReviewContent(
             ) {
                 // "After" (or the only image) fills the frame.
                 Image(
-                    bitmap = shown.asImageBitmap(),
+                    bitmap = shownImage,
                     contentDescription = null,
                     contentScale = ContentScale.Fit,
                     modifier = zoomLayer
                 )
-                if (comparing) {
+                if (comparing && beforeImage != null) {
                     // "Before" clipped left of the divider. The clip lives on
                     // an OUTER box (screen space) while the zoom layer sits
                     // inside — clipping after the scale would move the split
@@ -457,7 +457,7 @@ private fun ReviewContent(
                             .clipToFraction(split)
                     ) {
                         Image(
-                            bitmap = beforeBitmap!!.asImageBitmap(),
+                            bitmap = beforeImage,
                             contentDescription = null,
                             contentScale = ContentScale.Fit,
                             modifier = Modifier
